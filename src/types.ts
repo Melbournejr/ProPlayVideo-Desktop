@@ -55,6 +55,8 @@ export interface PerVideoPrefs {
   brightness: number;
   mirror: boolean;
   zoomPercent: number;
+  subDelay: number;
+  audioDelay: number;
 }
 
 export interface PlaybackInitOptions extends GlobalPlayerPrefs, PerVideoPrefs {}
@@ -107,6 +109,7 @@ export interface AppPersistedState {
   downloadedStreams: Record<string, DownloadedStreamRecord>;
   cloudAccounts: CloudAccount[];
   lanServerPort: number;
+  bookmarks: Record<string, VideoBookmark[]>;
 }
 
 export interface AudioTrackInfo {
@@ -139,6 +142,8 @@ export interface PlayerSnapshot {
   subVisible: boolean;
   subScale: number;
   subColor: string;
+  subDelay: number;
+  audioDelay: number;
   eqBands: number[];
   aspectMode: string;
   eofReached: boolean;
@@ -258,4 +263,23 @@ export interface LanServerStatus {
   webUrl: string;
   m3uUrl: string;
   videoCount: number;
+}
+export interface VideoBookmark {
+  id: string;
+  timeSec: number;
+  label: string;
+  createdAtMs: number;
+}
+
+export interface VideoNerdStats {
+  videoCodec: string;
+  audioCodec: string;
+  width: number;
+  height: number;
+  fps: number;
+  videoBitrateKbps: number;
+  audioBitrateKbps: number;
+  hwdecCurrent: string;
+  audioChannels: string;
+  droppedFrames: number;
 }

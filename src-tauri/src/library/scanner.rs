@@ -112,6 +112,10 @@ pub struct PerVideoPrefs {
     pub mirror: bool,
     #[serde(default = "default_zoom_percent")]
     pub zoom_percent: i32,
+    #[serde(default)]
+    pub sub_delay: f64,
+    #[serde(default)]
+    pub audio_delay: f64,
 }
 
 impl Default for PerVideoPrefs {
@@ -125,6 +129,8 @@ impl Default for PerVideoPrefs {
             brightness: 0,
             mirror: false,
             zoom_percent: 100,
+            sub_delay: 0.0,
+            audio_delay: 0.0,
         }
     }
 }
@@ -203,6 +209,16 @@ fn default_view_mode() -> String { "grid".to_string() }
 fn default_folder_sort() -> String { "name_asc".to_string() }
 fn default_ota_repo() -> String { "Melbournejr/ProPlayVideo-Desktop".to_string() }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoBookmark {
+    pub id: String,
+    pub time_sec: f64,
+    pub label: String,
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPersistedState {
@@ -246,6 +262,8 @@ pub struct AppPersistedState {
     pub cloud_accounts: Vec<CloudAccount>,
     #[serde(default = "default_lan_port")]
     pub lan_server_port: u16,
+    #[serde(default)]
+    pub bookmarks: HashMap<String, Vec<VideoBookmark>>,
 }
 
 impl AppPersistedState {
@@ -271,6 +289,7 @@ impl AppPersistedState {
             downloaded_streams: HashMap::new(),
             cloud_accounts: Vec::new(),
             lan_server_port: default_lan_port(),
+            bookmarks: HashMap::new(),
         }
     }
 }

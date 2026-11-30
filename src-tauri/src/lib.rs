@@ -18,7 +18,8 @@ use network::cloud_ops::{
 };
 use network::cloud_proxy::{CloudManager, OAuthPollResult};
 use network::lan_server::{LanServerManager, LanServerStatus};
-use player::controller::{PlaybackInitOptions, PlayerController, PlayerSnapshot};
+use player::controller::{PlaybackInitOptions, PlayerController, PlayerSnapshot, VideoNerdStats};
+use std::path::Path;
 use stream::downloader::{
     check_duplicate_stream, DuplicateCheckResult, StreamDownloadManager, StreamDownloadTask,
 };
@@ -26,7 +27,7 @@ use stream::m3u::{
     export_json_dialog, fetch_and_parse_m3u_url, import_json_dialog, parse_m3u_file,
     pick_and_parse_m3u_file, IptvChannel, M3uFileLoadResult,
 };
-use tauri::{AppHandle, LogicalSize, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, State, WebviewWindow};
 use updater::ota::{OtaCheckResult, OtaDownloadStatus, OtaManager};
 
 fn extract_win32_wid(window: &WebviewWindow) -> Result<i64, String> {
@@ -116,6 +117,16 @@ fn get_app_version() -> String {
 }
 
 #[tauri::command]
+fn get_launch_file() -> Option<String> {
+    for arg in std::env::args().skip(1) {
+        if !arg.starts_with('-') && Path::new(&arg).is_file() {
+            return Some(arg);
+        }
+    }
+    None
+}
+
+#[tauri::command]
 fn load_state() -> AppPersistedState {
     load_persisted_state()
 }
@@ -133,6 +144,13 @@ async fn get_video_thumbnail(path: String, modified_ms: u64) -> Option<String> {
     .await
     .ok()
     .flatten()
+}
+
+#[tauri::command]
+async fn clear_thumbnail_cache() -> u64 {
+    tauri::async_runtime::spawn_blocking(library::thumbnail::clear_thumbnail_cache)
+        .await
+        .unwrap_or(0)
 }
 
 #[tauri::command]
@@ -293,7 +311,7 @@ fn stream_clear_downloads(mgr: State<'_, StreamDownloadManager>) {
     mgr.clear_finished();
 }
 
-// --- Cloud Hub Commands (GDrive / WebDAV / SMB) ---
+// --- Cloud Hub Commands ---
 #[tauri::command]
 fn cloud_sync_accounts(mgr: State<'_, CloudManager>, accounts: Vec<CloudAccount>) {
     mgr.sync_accounts(accounts);
@@ -413,6 +431,14 @@ async fn mpv_toggle_pause(ctrl: State<'_, PlayerController>) -> Result<bool, Str
 }
 
 #[tauri::command]
+async fn mpv_set_pause(ctrl: State<'_, PlayerController>, paused: bool) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_pause(paused))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn mpv_seek_absolute(ctrl: State<'_, PlayerController>, sec: f64) -> Result<(), String> {
     let c = ctrl.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.seek_absolute(sec))
@@ -448,6 +474,25 @@ async fn mpv_set_volume(ctrl: State<'_, PlayerController>, volume: f64) -> Resul
 async fn mpv_set_speed(ctrl: State<'_, PlayerController>, speed: f64) -> Result<(), String> {
     let c = ctrl.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.set_speed(speed))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mpv_set_sub_delay(ctrl: State<'_, PlayerController>, delay_sec: f64) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_sub_delay(delay_sec))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mpv_set_audio_delay(
+    ctrl: State<'_, PlayerController>,
+    delay_sec: f64,
+) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_audio_delay(delay_sec))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -548,6 +593,14 @@ async fn mpv_get_snapshot(ctrl: State<'_, PlayerController>) -> Result<PlayerSna
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn mpv_get_nerd_stats(ctrl: State<'_, PlayerController>) -> Result<VideoNerdStats, String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.get_nerd_stats())
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // --- Window Commands ---
 #[tauri::command]
 fn win_minimize(window: WebviewWindow) {
@@ -631,6 +684,17 @@ pub fn run() {
         .manage(StreamDownloadManager::default())
         .manage(cloud_mgr.clone())
         .manage(LanServerManager::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                let list: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+                if !list.is_empty() {
+                    let _ = window.emit("native-file-drop", list);
+                }
+            }
+        })
         .setup(move |app| {
             let cm = cloud_mgr.clone();
             tauri::async_runtime::spawn(async move {
@@ -650,9 +714,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_version,
+            get_launch_file,
             load_state,
             save_state,
             get_video_thumbnail,
+            clear_thumbnail_cache,
             scan_library,
             pick_video_file,
             pick_subtitle_file,
@@ -689,11 +755,14 @@ pub fn run() {
             mpv_play,
             mpv_stop,
             mpv_toggle_pause,
+            mpv_set_pause,
             mpv_seek_absolute,
             mpv_seek_relative,
             mpv_frame_step,
             mpv_set_volume,
             mpv_set_speed,
+            mpv_set_sub_delay,
+            mpv_set_audio_delay,
             mpv_set_audio_track,
             mpv_set_audio_downmix,
             mpv_set_ab_loop,
@@ -704,6 +773,7 @@ pub fn run() {
             mpv_screenshot,
             mpv_set_mini_player,
             mpv_get_snapshot,
+            mpv_get_nerd_stats,
             win_minimize,
             win_toggle_maximize,
             win_toggle_fullscreen,

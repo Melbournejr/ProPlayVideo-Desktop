@@ -404,6 +404,25 @@ export const StreamHub: React.FC<StreamHubProps> = ({
               <Upload size={13} />
               <span>{"Nh\u1EADp JSON"}</span>
             </button>
+            {state.streamHistory.length > 0 && (
+              <button
+                className="pill-btn danger"
+                title="X\u00F3a l\u1ECBch s\u1EED Stream"
+                onClick={() => {
+                  const hasPinned = state.streamHistory.some((x) => x.pinned);
+                  const msg = hasPinned
+                    ? "X\u00F3a to\u00E0n b\u1ED9 l\u1ECBch s\u1EED Stream ch\u01B0a ghim? (C\u00E1c m\u1EE5c \u0111\u00E3 Ghim s\u1EBD \u0111\u01B0\u1EE3c gi\u1EEF l\u1EA1i)"
+                    : "X\u00F3a to\u00E0n b\u1ED9 l\u1ECBch s\u1EED Stream?";
+                  if (!window.confirm(msg)) return;
+                  const kept = hasPinned ? state.streamHistory.filter((x) => x.pinned) : [];
+                  onPersistState({ ...state, streamHistory: kept });
+                  flashMsg("\u0110\u00E3 d\u1ECDn s\u1EA1ch l\u1ECBch s\u1EED Stream");
+                }}
+              >
+                <Trash2 size={13} />
+                <span>{"X\u00F3a l\u1ECBch s\u1EED"}</span>
+              </button>
+            )}
           </div>
 
           {/* Stream History List */}

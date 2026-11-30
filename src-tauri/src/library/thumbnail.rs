@@ -235,3 +235,17 @@ fn extract_platform_jpeg(path: &str) -> Option<Vec<u8>> {
         res
     }
 }
+pub fn clear_thumbnail_cache() -> u64 {
+    let thumbs_dir = app_data_dir().join("thumbs");
+    let mut freed: u64 = 0;
+    if let Ok(entries) = std::fs::read_dir(&thumbs_dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() && std::fs::remove_file(entry.path()).is_ok() {
+                    freed += meta.len();
+                }
+            }
+        }
+    }
+    freed
+}

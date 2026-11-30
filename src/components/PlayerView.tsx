@@ -2,15 +2,20 @@ import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  Activity,
   ArrowLeft,
+  Bookmark,
   Camera,
+  Clock,
   Download,
   FlipHorizontal2,
+  HelpCircle,
   Maximize,
   Minimize2,
   Pause,
   PictureInPicture2,
   Play,
+  Plus,
   RotateCcw,
   RotateCw,
   SkipBack,
@@ -18,6 +23,7 @@ import {
   Sliders,
   Sparkles,
   Subtitles,
+  Trash2,
   Volume2,
   X
 } from "lucide-react";
@@ -27,7 +33,9 @@ import {
   PerVideoPrefs,
   PlaybackInitOptions,
   PlayerSnapshot,
-  ThemeEngineId
+  ThemeEngineId,
+  VideoBookmark,
+  VideoNerdStats
 } from "../types";
 import { formatSec, SeekBar } from "./SeekBar";
 
@@ -40,15 +48,17 @@ interface PlayerViewProps {
   themeEngine: ThemeEngineId;
   globalPrefs: GlobalPlayerPrefs;
   perVideoPrefs: PerVideoPrefs;
+  bookmarks: VideoBookmark[];
   onUpdateGlobalPrefs: (patch: Partial<GlobalPlayerPrefs>) => void;
   onUpdatePerVideoPrefs: (target: string, patch: Partial<PerVideoPrefs>) => void;
+  onUpdateBookmarks: (target: string, nextList: VideoBookmark[]) => void;
   onProgressSave: (target: string, posSec: number, durSec: number) => void;
   onSwitchIndex: (newIndex: number) => void;
   onDownloadStream?: (url: string, title: string) => void;
   onBack: () => void;
 }
 
-type ModalKind = "none" | "studio" | "tools";
+type ModalKind = "none" | "studio" | "tools" | "bookmarks" | "shortcuts";
 
 const EQ_LABELS = ["60Hz", "230Hz", "910Hz", "3.6k", "14k"];
 const EQ_PRESETS: { name: string; bands: number[] }[] = [
@@ -56,6 +66,21 @@ const EQ_PRESETS: { name: string; bands: number[] }[] = [
   { name: "Si\u00EAu tr\u1EA7m", bands: [7, 4, 0, 2, 4] },
   { name: "R\u1EA1p phim", bands: [5, 3, -1, 4, 6] },
   { name: "Gi\u1ECDng n\u00F3i", bands: [-3, 2, 6, 4, 1] }
+];
+
+const SHORTCUT_LIST: Array<[string, string]> = [
+  ["Space", "Ph\u00E1t / T\u1EA1m d\u1EEBng"],
+  ["\u2190 / \u2192", "Tua l\u00F9i / t\u1EDBi 5 gi\u00E2y"],
+  ["J / L", "Tua l\u00F9i / t\u1EDBi 10 gi\u00E2y"],
+  ["\u2191 / \u2193", "T\u0103ng / Gi\u1EA3m \u00E2m l\u01B0\u1EE3ng 10%"],
+  [", / .", "Tua t\u1EEBng khung h\u00ECnh (-/+1 Frame)"],
+  ["[ / ]", "Gi\u1EA3m / T\u0103ng t\u1ED1c \u0111\u1ED9 ph\u00E1t"],
+  ["N / P", "Video ti\u1EBFp theo / tr\u01B0\u1EDBc \u0111\u00F3"],
+  ["V", "B\u1EADt / T\u1EAFt ph\u1EE5 \u0111\u1EC1"],
+  ["S", "Ch\u1EE5p \u1EA3nh khung h\u00ECnh g\u1ED1c"],
+  ["B", "\u0110\u00E1nh d\u1EA5u nhanh (Bookmark)"],
+  ["I", "B\u1EADt / T\u1EAFt Nerd Stats"],
+  ["F / M", "To\u00E0n m\u00E0n h\u00ECnh / Mini Player"]
 ];
 
 export const PlayerView: React.FC<PlayerViewProps> = ({
@@ -67,8 +92,10 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   themeEngine,
   globalPrefs,
   perVideoPrefs,
+  bookmarks,
   onUpdateGlobalPrefs,
   onUpdatePerVideoPrefs,
+  onUpdateBookmarks,
   onProgressSave,
   onSwitchIndex,
   onDownloadStream,
@@ -81,6 +108,11 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const [toast, setToast] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const [showNerdStats, setShowNerdStats] = useState(false);
+  const [nerdStats, setNerdStats] = useState<VideoNerdStats | null>(null);
+  const [sleepRemainingSec, setSleepRemainingSec] = useState(0);
+  const [bookmarkLabel, setBookmarkLabel] = useState("");
+
   const hideTimer = useRef<number | null>(null);
   const hudHoveredRef = useRef(false);
   const lastSavedTick = useRef(0);
@@ -89,11 +121,12 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const openedAtRef = useRef<number>(Date.now());
   const pollInFlightRef = useRef(false);
 
-  // Luon doc prefs moi nhat ma khong trigger reload video trong useEffect
   const globalPrefsRef = useRef(globalPrefs);
   globalPrefsRef.current = globalPrefs;
   const perVideoPrefsRef = useRef(perVideoPrefs);
   perVideoPrefsRef.current = perVideoPrefs;
+  const bookmarksRef = useRef(bookmarks);
+  bookmarksRef.current = bookmarks;
 
   const hasPlaylist = playlist.length > 1 && currentIndex >= 0;
   const hasPrev = hasPlaylist && currentIndex > 0;
@@ -115,7 +148,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
 
   const flashToast = (msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast((prev) => (prev === msg ? null : prev)), 1600);
+    window.setTimeout(() => setToast((prev) => (prev === msg ? null : prev)), 1700);
   };
 
   const scheduleHide = (delayMs = 1300) => {
@@ -132,7 +165,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     scheduleHide(1300);
   };
 
-  // Nap video & tu dong ap dung cai dat 2 tang (Chung + Rieng tung video)
+  // Nap video & tu dong ap dung cai dat 2 tang
   useEffect(() => {
     eofHandledRef.current = false;
     openedAtRef.current = Date.now();
@@ -155,7 +188,9 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       contrast: vp.contrast,
       brightness: vp.brightness,
       mirror: vp.mirror,
-      zoomPercent: vp.zoomPercent
+      zoomPercent: vp.zoomPercent,
+      subDelay: vp.subDelay ?? 0,
+      audioDelay: vp.audioDelay ?? 0
     };
     invoke("mpv_play", { target, startSec, initOpts }).catch((err) => {
       setErrorMsg(String(err));
@@ -172,6 +207,35 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     return () => window.removeEventListener("beforeunload", onUnload);
   }, [target, startSec, onProgressSave]);
 
+  // Sleep Timer countdown
+  useEffect(() => {
+    if (sleepRemainingSec <= 0) return;
+    const id = window.setInterval(() => {
+      setSleepRemainingSec((prev) => {
+        if (prev <= 1) {
+          invoke("mpv_set_pause", { paused: true }).catch(() => {});
+          persistIfValid();
+          flashToast("\u0110\u00E3 t\u1EA1m d\u1EEBng theo H\u1EB9n gi\u1EDD t\u1EAFt");
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [sleepRemainingSec > 0]);
+
+  // Poll Nerd Stats when enabled
+  useEffect(() => {
+    if (!showNerdStats) return;
+    const fetchStats = () => {
+      invoke<VideoNerdStats>("mpv_get_nerd_stats").then(setNerdStats).catch(() => {});
+    };
+    fetchStats();
+    const id = window.setInterval(fetchStats, 1000);
+    return () => window.clearInterval(id);
+  }, [showNerdStats]);
+
+  // Poll snapshot
   useEffect(() => {
     const id = window.setInterval(async () => {
       if (pollInFlightRef.current) return;
@@ -212,9 +276,26 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   };
 
   const applySpeed = (nextSpeed: number) => {
-    setSnap((prev) => (prev ? { ...prev, speed: nextSpeed } : prev));
-    invoke("mpv_set_speed", { speed: nextSpeed });
-    onUpdatePerVideoPrefs(target, { speed: nextSpeed });
+    const clamped = Math.round(Math.min(4.0, Math.max(0.25, nextSpeed)) * 100) / 100;
+    setSnap((prev) => (prev ? { ...prev, speed: clamped } : prev));
+    invoke("mpv_set_speed", { speed: clamped });
+    onUpdatePerVideoPrefs(target, { speed: clamped });
+  };
+
+  const applySubDelay = (nextSec: number) => {
+    const clamped = Math.round(Math.min(30, Math.max(-30, nextSec)) * 100) / 100;
+    setSnap((prev) => (prev ? { ...prev, subDelay: clamped } : prev));
+    invoke("mpv_set_sub_delay", { delaySec: clamped });
+    onUpdatePerVideoPrefs(target, { subDelay: clamped });
+    flashToast(`\u0110\u1ED9 tr\u1EC5 ph\u1EE5 \u0111\u1EC1: ${clamped >= 0 ? "+" : ""}${clamped.toFixed(1)}s`);
+  };
+
+  const applyAudioDelay = (nextSec: number) => {
+    const clamped = Math.round(Math.min(10, Math.max(-10, nextSec)) * 100) / 100;
+    setSnap((prev) => (prev ? { ...prev, audioDelay: clamped } : prev));
+    invoke("mpv_set_audio_delay", { delaySec: clamped });
+    onUpdatePerVideoPrefs(target, { audioDelay: clamped });
+    flashToast(`\u0110\u1ED9 tr\u1EC5 \u00E2m thanh: ${clamped >= 0 ? "+" : ""}${clamped.toFixed(1)}s`);
   };
 
   const applyVideoFilters = (patch: Partial<PlayerSnapshot>) => {
@@ -266,8 +347,28 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     onUpdateGlobalPrefs({ subVisible: visible, subScale: scale, subColor: color });
   };
 
+  const addBookmarkAtCurrent = (customLabel?: string) => {
+    const pos = latestSnapRef.current?.positionSec ?? 0;
+    const lbl = (customLabel ?? "").trim() || `M\u1ED1c ${formatSec(pos)}`;
+    const nextItem: VideoBookmark = {
+      id: `bm_${Date.now()}`,
+      timeSec: pos,
+      label: lbl,
+      createdAtMs: Date.now()
+    };
+    const nextList = [...bookmarksRef.current, nextItem].sort((a, b) => a.timeSec - b.timeSec);
+    onUpdateBookmarks(target, nextList);
+    setBookmarkLabel("");
+    flashToast(`\u0110\u00E3 \u0111\u00E1nh d\u1EA5u: ${lbl}`);
+  };
+
+  // Full Desktop Keyboard Shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+
+      const k = e.key.toLowerCase();
       if (e.code === "Space") {
         e.preventDefault();
         invoke("mpv_toggle_pause").then(() => persistIfValid());
@@ -278,6 +379,45 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       } else if (e.code === "ArrowLeft") {
         invoke("mpv_seek_relative", { deltaSec: -5 });
         flashToast("-5s");
+      } else if (k === "l") {
+        invoke("mpv_seek_relative", { deltaSec: 10 });
+        flashToast("+10s");
+      } else if (k === "j") {
+        invoke("mpv_seek_relative", { deltaSec: -10 });
+        flashToast("-10s");
+      } else if (e.key === ".") {
+        invoke("mpv_frame_step", { forward: true });
+        flashToast("+1 Frame");
+      } else if (e.key === ",") {
+        invoke("mpv_frame_step", { forward: false });
+        flashToast("-1 Frame");
+      } else if (e.key === "]") {
+        const next = Math.min(4.0, (latestSnapRef.current?.speed ?? perVideoPrefsRef.current.speed) + 0.25);
+        applySpeed(next);
+        flashToast(`T\u1ED1c \u0111\u1ED9: ${next}x`);
+      } else if (e.key === "[") {
+        const next = Math.max(0.25, (latestSnapRef.current?.speed ?? perVideoPrefsRef.current.speed) - 0.25);
+        applySpeed(next);
+        flashToast(`T\u1ED1c \u0111\u1ED9: ${next}x`);
+      } else if (k === "n" && hasNext) {
+        switchWithSave(currentIndex + 1);
+      } else if (k === "p" && hasPrev) {
+        switchWithSave(currentIndex - 1);
+      } else if (k === "v") {
+        const gp = globalPrefsRef.current;
+        const nextVis = !(latestSnapRef.current?.subVisible ?? gp.subVisible);
+        applySubtitleStyle(nextVis, latestSnapRef.current?.subScale ?? gp.subScale, latestSnapRef.current?.subColor ?? gp.subColor);
+        flashToast(nextVis ? "Ph\u1EE5 \u0111\u1EC1: B\u1EACT" : "Ph\u1EE5 \u0111\u1EC1: T\u1EAET");
+      } else if (k === "s") {
+        invoke<string>("mpv_screenshot")
+          .then((saved) => flashToast(`\u0110\u00E3 ch\u1EE5p \u1EA3nh: ${saved.split("\\").pop()}`))
+          .catch((err) => flashToast(`L\u1ED7i: ${String(err)}`));
+      } else if (k === "b") {
+        addBookmarkAtCurrent();
+      } else if (k === "i") {
+        setShowNerdStats((prev) => !prev);
+      } else if (e.key === "?" || k === "h") {
+        setModal((prev) => (prev === "shortcuts" ? "none" : "shortcuts"));
       } else if (e.code === "ArrowUp") {
         const nextVol = Math.min(200, Math.round((latestSnapRef.current?.volume ?? globalPrefsRef.current.volume) + 10));
         applyVolume(nextVol);
@@ -286,9 +426,9 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         const nextVol = Math.max(0, Math.round((latestSnapRef.current?.volume ?? globalPrefsRef.current.volume) - 10));
         applyVolume(nextVol);
         flashToast(`\u00C2m l\u01B0\u1EE3ng: ${nextVol}%`);
-      } else if (e.key.toLowerCase() === "f") {
+      } else if (k === "f") {
         invoke("win_toggle_fullscreen");
-      } else if (e.key.toLowerCase() === "m") {
+      } else if (k === "m") {
         invoke("mpv_set_mini_player", { enable: !(latestSnapRef.current?.isMiniPlayer ?? false) });
       } else if (e.code === "Escape") {
         if (modal !== "none") setModal("none");
@@ -297,7 +437,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [modal, target]);
+  }, [modal, target, hasNext, hasPrev, currentIndex]);
 
   const handleExit = async () => {
     persistIfValid();
@@ -434,6 +574,19 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         style={{ position: "absolute", top: 0, left: 0, right: 0, height: 32, zIndex: 10 }}
       />
 
+      {/* Nerd Stats Overlay */}
+      {showNerdStats && nerdStats && (
+        <div className="nerd-stats-box mono">
+          <div style={{ fontWeight: 700, color: "var(--accent)", marginBottom: 4 }}>{"NERD STATS (libmpv D3D11)"}</div>
+          <div>{`Video: ${nerdStats.videoCodec}`}</div>
+          <div>{`Res/FPS: ${nerdStats.width}x${nerdStats.height} @ ${nerdStats.fps.toFixed(2)} fps`}</div>
+          <div>{`HWDEC: ${nerdStats.hwdecCurrent || "software"}`}</div>
+          <div>{`Audio: ${nerdStats.audioCodec} (${nerdStats.audioChannels})`}</div>
+          <div>{`Bitrate: V ${Math.round(nerdStats.videoBitrateKbps)}k / A ${Math.round(nerdStats.audioBitrateKbps)}k`}</div>
+          <div>{`Dropped frames: ${nerdStats.droppedFrames}`}</div>
+        </div>
+      )}
+
       {errorMsg && (
         <div
           className="player-hud-dark"
@@ -489,16 +642,35 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
           }}
         >
           <div className="cinema-hud-inner">
-            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
-              <button className="icon-btn" style={{ width: 28, height: 28 }} onClick={handleExit} title="Quay l\u1EA1i">
+            <div style={{ display: "flex", alignItems: "center", gap: 7, marginBottom: 4 }}>
+              <button className="icon-btn" style={{ width: 28, height: 28 }} onClick={handleExit} title="Quay l\u1EA1i (Esc)">
                 <ArrowLeft size={14} />
               </button>
               <div style={{ flex: 1, fontWeight: 600, fontSize: 12.5, color: "#FFFFFF", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                 {title}
               </div>
+              {sleepRemainingSec > 0 && (
+                <span className="badge mono" style={{ fontSize: 10 }}>{`Ng\u1EE7 ${formatSec(sleepRemainingSec)}`}</span>
+              )}
               {snap && snap.videoWidth > 0 && (
                 <span className="badge mono" style={{ fontSize: 10 }}>{`${snap.videoWidth}x${snap.videoHeight}`}</span>
               )}
+              <button
+                className={`icon-btn ${bookmarks.length > 0 ? "active" : ""}`}
+                style={{ width: 28, height: 28 }}
+                title="Bookmarks (B)"
+                onClick={() => setModal("bookmarks")}
+              >
+                <Bookmark size={13} />
+              </button>
+              <button
+                className="icon-btn"
+                style={{ width: 28, height: 28 }}
+                title="Ph\u00EDm t\u1EAFt (?)"
+                onClick={() => setModal("shortcuts")}
+              >
+                <HelpCircle size={13} />
+              </button>
               <button
                 className="icon-btn"
                 style={{ width: 28, height: 28 }}
@@ -722,13 +894,13 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         </div>
       )}
 
-      {/* Tools & Subtitles Bottom Sheet */}
+      {/* Tools, Delays, Sleep Timer & Subtitles Sheet */}
       {modal === "tools" && (
-        <div className="bottom-sheet player-hud-dark">
+        <div className="bottom-sheet player-hud-dark" style={{ maxHeight: 410 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 13.5 }}>
               <Sliders size={15} color="var(--accent)" />
-              <span>{"Ti\u1EC7n \u00EDch & Ph\u1EE5 \u0111\u1EC1"}</span>
+              <span>{"Ti\u1EC7n \u00EDch, \u0110\u1ED3ng b\u1ED9 & Ph\u1EE5 \u0111\u1EC1"}</span>
             </div>
             <button className="icon-btn" style={{ width: 28, height: 28 }} onClick={() => setModal("none")}><X size={14} /></button>
           </div>
@@ -736,7 +908,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
             <button
               className="pill-btn"
-              style={{ height: 30 }}
+              style={{ height: 29 }}
               onClick={async () => {
                 setModal("none");
                 try {
@@ -748,12 +920,21 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               }}
             >
               <Camera size={13} />
-              <span>{"Ch\u1EE5p khung h\u00ECnh"}</span>
+              <span>{"Ch\u1EE5p khung"}</span>
+            </button>
+
+            <button
+              className={`pill-btn ${showNerdStats ? "active" : ""}`}
+              style={{ height: 29 }}
+              onClick={() => setShowNerdStats((v) => !v)}
+            >
+              <Activity size={13} />
+              <span>{"Nerd Stats"}</span>
             </button>
 
             <button
               className="pill-btn"
-              style={{ height: 30 }}
+              style={{ height: 29 }}
               onClick={() => {
                 setModal("none");
                 invoke("mpv_set_mini_player", { enable: true });
@@ -766,7 +947,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             {isHttpStream && onDownloadStream && (
               <button
                 className="pill-btn active"
-                style={{ height: 30 }}
+                style={{ height: 29 }}
                 onClick={() => {
                   setModal("none");
                   onDownloadStream(target, title);
@@ -774,7 +955,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                 }}
               >
                 <Download size={13} />
-                <span>{"T\u1EA3i video n\u00E0y"}</span>
+                <span>{"T\u1EA3i video"}</span>
               </button>
             )}
 
@@ -782,7 +963,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               <button
                 key={m}
                 className={`pill-btn ${(snap?.aspectMode ?? globalPrefs.aspectMode) === m ? "active" : ""}`}
-                style={{ height: 30 }}
+                style={{ height: 29 }}
                 onClick={() => applyVideoFilters({ aspectMode: m })}
               >
                 {m === "fit" ? "V\u1EEBa khung" : m === "zoom" ? "C\u1EAFt tr\u00E0n" : "K\u00E9o gi\u00E3n"}
@@ -790,10 +971,52 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             ))}
           </div>
 
+          {/* Sleep Timer */}
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginBottom: 10, paddingTop: 8, borderTop: "1px solid rgba(255,255,255,0.12)", fontSize: 12 }}>
+            <Clock size={13} color="var(--accent)" />
+            <span>{"H\u1EB9n gi\u1EDD t\u1EAFt:"}</span>
+            {[0, 15, 30, 45, 60].map((mins) => {
+              const active = (mins === 0 && sleepRemainingSec === 0) || (mins > 0 && Math.ceil(sleepRemainingSec / 60) === mins);
+              return (
+                <button
+                  key={mins}
+                  className={`pill-btn ${active ? "active" : ""}`}
+                  style={{ height: 26, padding: "0 9px", fontSize: 11 }}
+                  onClick={() => {
+                    setSleepRemainingSec(mins * 60);
+                    flashToast(mins === 0 ? "\u0110\u00E3 t\u1EAFt h\u1EB9n gi\u1EDD" : `H\u1EB9n t\u1EA1m d\u1EEBng sau ${mins} ph\u00FAt`);
+                  }}
+                >
+                  {mins === 0 ? "T\u1EAFt" : `${mins}p`}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Sub Delay & Audio Delay */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10, paddingTop: 8, borderTop: "1px solid rgba(255,255,255,0.12)", fontSize: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+              <span>{`Tr\u1EC5 ph\u1EE5 \u0111\u1EC1: ${(snap?.subDelay ?? perVideoPrefs.subDelay ?? 0).toFixed(1)}s`}</span>
+              <div style={{ display: "flex", gap: 5 }}>
+                <button className="pill-btn" style={{ height: 26, padding: "0 9px", fontSize: 11 }} onClick={() => applySubDelay((snap?.subDelay ?? perVideoPrefs.subDelay ?? 0) - 0.5)}>{"-0.5s"}</button>
+                <button className="pill-btn" style={{ height: 26, padding: "0 9px", fontSize: 11 }} onClick={() => applySubDelay(0)}>{"0s"}</button>
+                <button className="pill-btn" style={{ height: 26, padding: "0 9px", fontSize: 11 }} onClick={() => applySubDelay((snap?.subDelay ?? perVideoPrefs.subDelay ?? 0) + 0.5)}>{"+0.5s"}</button>
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+              <span>{`Tr\u1EC5 \u00E2m thanh: ${(snap?.audioDelay ?? perVideoPrefs.audioDelay ?? 0).toFixed(1)}s`}</span>
+              <div style={{ display: "flex", gap: 5 }}>
+                <button className="pill-btn" style={{ height: 26, padding: "0 9px", fontSize: 11 }} onClick={() => applyAudioDelay((snap?.audioDelay ?? perVideoPrefs.audioDelay ?? 0) - 0.1)}>{"-0.1s"}</button>
+                <button className="pill-btn" style={{ height: 26, padding: "0 9px", fontSize: 11 }} onClick={() => applyAudioDelay(0)}>{"0s"}</button>
+                <button className="pill-btn" style={{ height: 26, padding: "0 9px", fontSize: 11 }} onClick={() => applyAudioDelay((snap?.audioDelay ?? perVideoPrefs.audioDelay ?? 0) + 0.1)}>{"+0.1s"}</button>
+              </div>
+            </div>
+          </div>
+
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
             <button
               className={`pill-btn ${(snap?.subVisible ?? globalPrefs.subVisible) ? "active" : ""}`}
-              style={{ height: 30 }}
+              style={{ height: 29 }}
               onClick={() =>
                 applySubtitleStyle(
                   !(snap?.subVisible ?? globalPrefs.subVisible),
@@ -808,7 +1031,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
 
             <button
               className="pill-btn"
-              style={{ height: 30 }}
+              style={{ height: 29 }}
               onClick={async () => {
                 const subPath = await invoke<string | null>("pick_subtitle_file");
                 if (subPath) {
@@ -872,7 +1095,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               <button
                 key={sz.lbl}
                 className={`pill-btn ${Math.abs((snap?.subScale ?? globalPrefs.subScale) - sz.val) < 0.05 ? "active" : ""}`}
-                style={{ height: 28 }}
+                style={{ height: 27 }}
                 onClick={() => applySubtitleStyle(true, sz.val, snap?.subColor ?? globalPrefs.subColor)}
               >
                 {sz.lbl}
@@ -886,11 +1109,107 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               <button
                 key={c.col}
                 className={`pill-btn ${(snap?.subColor ?? globalPrefs.subColor) === c.col ? "active" : ""}`}
-                style={{ height: 28, color: (snap?.subColor ?? globalPrefs.subColor) === c.col ? "#fff" : c.col }}
+                style={{ height: 27, color: (snap?.subColor ?? globalPrefs.subColor) === c.col ? "#fff" : c.col }}
                 onClick={() => applySubtitleStyle(true, snap?.subScale ?? globalPrefs.subScale, c.col)}
               >
                 {c.lbl}
               </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Bookmarks Bottom Sheet */}
+      {modal === "bookmarks" && (
+        <div className="bottom-sheet player-hud-dark">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 13.5 }}>
+              <Bookmark size={15} color="var(--accent)" />
+              <span>{`\u0110\u00E1nh d\u1EA5u \u0111o\u1EA1n hay (${bookmarks.length})`}</span>
+            </div>
+            <button className="icon-btn" style={{ width: 28, height: 28 }} onClick={() => setModal("none")}><X size={14} /></button>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+            <input
+              className="glass-input"
+              style={{ height: 34, color: "#fff" }}
+              value={bookmarkLabel}
+              onChange={(e) => setBookmarkLabel(e.target.value)}
+              placeholder={`Ghi ch\u00FA t\u1EA1i ${formatSec(snap?.positionSec ?? 0)}...`}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") addBookmarkAtCurrent(bookmarkLabel);
+              }}
+            />
+            <button className="pill-btn active" style={{ height: 34 }} onClick={() => addBookmarkAtCurrent(bookmarkLabel)}>
+              <Plus size={14} />
+              <span>{"L\u01B0u m\u1ED1c"}</span>
+            </button>
+          </div>
+
+          {bookmarks.length === 0 ? (
+            <div style={{ fontSize: 12.5, color: "rgba(255,255,255,0.65)", textAlign: "center", padding: 14 }}>
+              {"Ch\u01B0a c\u00F3 \u0111\u00E1nh d\u1EA5u n\u00E0o. Nh\u1EA5n ph\u00EDm B b\u1EA5t k\u1EF3 l\u00FAc n\u00E0o \u0111\u1EC3 l\u01B0u nhanh."}
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {bookmarks.map((bm) => (
+                <div
+                  key={bm.id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: "7px 10px",
+                    borderRadius: 10,
+                    background: "rgba(255,255,255,0.07)",
+                    cursor: "pointer"
+                  }}
+                  onClick={() => {
+                    invoke("mpv_seek_absolute", { sec: bm.timeSec });
+                    persistIfValid(bm.timeSec);
+                    setModal("none");
+                    flashToast(`Nh\u1EA3y t\u1EDBi ${formatSec(bm.timeSec)}`);
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                    <span className="badge mono">{formatSec(bm.timeSec)}</span>
+                    <span style={{ fontSize: 12.5, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{bm.label}</span>
+                  </div>
+                  <button
+                    className="icon-btn danger"
+                    style={{ width: 26, height: 26 }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onUpdateBookmarks(target, bookmarks.filter((x) => x.id !== bm.id));
+                    }}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Keyboard Shortcuts Help Sheet */}
+      {modal === "shortcuts" && (
+        <div className="bottom-sheet player-hud-dark">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 13.5 }}>
+              <HelpCircle size={15} color="var(--accent)" />
+              <span>{"Ph\u00EDm t\u1EAFt nhanh tr\u00EAn m\u00E1y t\u00EDnh"}</span>
+            </div>
+            <button className="icon-btn" style={{ width: 28, height: 28 }} onClick={() => setModal("none")}><X size={14} /></button>
+          </div>
+          <div className="shortcut-grid">
+            {SHORTCUT_LIST.map(([keyLbl, desc]) => (
+              <div key={keyLbl} style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span className="kbd-chip mono">{keyLbl}</span>
+                <span style={{ color: "rgba(255,255,255,0.86)" }}>{desc}</span>
+              </div>
             ))}
           </div>
         </div>

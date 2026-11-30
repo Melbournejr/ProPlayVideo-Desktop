@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   ArrowLeft,
+  CheckSquare,
   Clock,
   CloudDownload,
   Columns2,
@@ -42,7 +44,8 @@ import {
   PerVideoPrefs,
   StreamDownloadTask,
   StreamEntry,
-  ThemeEngineId
+  ThemeEngineId,
+  VideoBookmark
 } from "./types";
 import {
   GLASS_ACCENTS,
@@ -77,7 +80,9 @@ const DEFAULT_PER_VIDEO_PREFS: PerVideoPrefs = {
   contrast: 0,
   brightness: 0,
   mirror: false,
-  zoomPercent: 100
+  zoomPercent: 100,
+  subDelay: 0,
+  audioDelay: 0
 };
 
 function formatBytes(bytes: number): string {
@@ -150,6 +155,81 @@ export const App: React.FC = () => {
 
   const stateRef = useRef(state);
   stateRef.current = state;
+  playerSessionRef.current = playerSession ? { title: playerSession.title, target: playerSession.target } : null;
+
+  // Check Windows "Open with" CLI argument on startup
+  useEffect(() => {
+    invoke<string | null>("get_launch_file")
+      .then((filePath) => {
+        if (!filePath) return;
+        const name = filePath.split("\\").pop() ?? "Video";
+        setPlayerSession({
+          title: name,
+          target: filePath,
+          playlist: [],
+          index: -1,
+          startSec: findSavedPosSec(stateRef.current.positions, filePath)
+        });
+      })
+      .catch(() => {});
+  }, []);
+
+  // Native Drag & Drop for video files and external subtitles (.srt/.ass)
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listen<string[]>("native-file-drop", (ev) => {
+      const paths = ev.payload || [];
+      if (paths.length === 0) return;
+      const first = paths[0];
+      const ext = first.split(".").pop()?.toLowerCase() ?? "";
+      if (["srt", "ass", "ssa", "vtt", "sub"].includes(ext)) {
+        const cur = playerSessionRef.current;
+        if (cur) {
+          invoke("mpv_add_subtitle", { path: first })
+            .then(() => {
+              handleUpdatePerVideoPrefs(cur.target, { externalSubPath: first });
+              handleUpdateGlobalPrefs({ subVisible: true });
+              showToast(`\u0110\u00E3 n\u1EA1p ph\u1EE5 \u0111\u1EC1: ${first.split("\\").pop()}`);
+            })
+            .catch(() => {});
+        } else {
+          showToast("H\u00E3y m\u1EDF video tr\u01B0\u1EDBc khi k\u00E9o th\u1EA3 file ph\u1EE5 \u0111\u1EC1");
+        }
+        return;
+      }
+      if (["mp4", "mkv", "webm", "mov", "avi", "ts", "m4v", "flv", "wmv", "mpg", "mpeg", "m2ts"].includes(ext)) {
+        const name = first.split("\\").pop() ?? "Video";
+        setPlayerSession({
+          title: name,
+          target: first,
+          playlist: [],
+          index: -1,
+          startSec: findSavedPosSec(stateRef.current.positions, first)
+        });
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Global Ctrl+F search shortcut when browsing Library
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (playerSessionRef.current) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setActiveTab("library");
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setAppToast(msg);
@@ -320,6 +400,68 @@ export const App: React.FC = () => {
       return next;
     });
   }, []);
+
+  const getBookmarksFor = (target: string): VideoBookmark[] => {
+    const map = stateRef.current.bookmarks || {};
+    const k = normKey(target);
+    return map[k] || map[target] || [];
+  };
+
+  const handleUpdateBookmarks = useCallback((target: string, nextList: VideoBookmark[]) => {
+    setState((prev) => {
+      const k = normKey(target);
+      const nextMap = { ...(prev.bookmarks || {}) };
+      if (k !== target) delete nextMap[target];
+      nextMap[k] = nextList;
+      const next: AppPersistedState = { ...prev, bookmarks: nextMap };
+      stateRef.current = next;
+      invoke("save_state", { state: next }).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const removeContinueWatching = (path: string) => {
+    const latest = stateRef.current;
+    const nextPos = { ...latest.positions };
+    const low = path.toLowerCase();
+    for (const k of Object.keys(nextPos)) {
+      if (k.toLowerCase() === low) delete nextPos[k];
+    }
+    persistState({ ...latest, positions: nextPos });
+  };
+
+  const clearAllContinueWatching = () => {
+    if (!window.confirm("X\u00F3a to\u00E0n b\u1ED9 m\u1EE5c Ti\u1EBFp t\u1EE5c xem? (Kh\u00F4ng x\u00F3a file video g\u1ED1c)")) return;
+    const latest = stateRef.current;
+    const nextPos = { ...latest.positions };
+    for (const item of continueWatching) {
+      delete nextPos[item.video.path];
+    }
+    persistState({ ...latest, positions: nextPos });
+    showToast("\u0110\u00E3 x\u00F3a danh s\u00E1ch Ti\u1EBFp t\u1EE5c xem");
+  };
+
+  const removeHistoryItem = (path: string) => {
+    const latest = stateRef.current;
+    const low = path.toLowerCase();
+    persistState({ ...latest, history: latest.history.filter((p) => p.toLowerCase() !== low) });
+  };
+
+  const toggleSelectPath = (path: string) => {
+    setSelectedPaths((prev) =>
+      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
+    );
+  };
+
+  const handleVideoCardClick = (e: React.MouseEvent, v: DesktopVideoItem, list: DesktopVideoItem[]) => {
+    if (multiSelectMode || e.ctrlKey) {
+      e.preventDefault();
+      if (!multiSelectMode) setMultiSelectMode(true);
+      toggleSelectPath(v.path);
+    } else {
+      openVideo(v, list);
+    }
+  };
 
   const openVideo = (vid: DesktopVideoItem, playlist: DesktopVideoItem[]) => {
     const latest = stateRef.current;
@@ -515,7 +657,9 @@ export const App: React.FC = () => {
           themeEngine={state.themeEngine}
           globalPrefs={state.globalPrefs}
           perVideoPrefs={getPerVideoPrefs(playerSession.target)}
+          bookmarks={getBookmarksFor(playerSession.target)}
           onUpdateGlobalPrefs={handleUpdateGlobalPrefs}
+          onUpdateBookmarks={handleUpdateBookmarks}
           onUpdatePerVideoPrefs={handleUpdatePerVideoPrefs}
           onProgressSave={handleProgressSave}
           onSwitchIndex={(nextIdx) => {
@@ -750,7 +894,10 @@ export const App: React.FC = () => {
                 </div>
               ) : (
                 <div style={{ marginBottom: 16 }}>
-                  <div style={{ fontSize: 13.5, fontWeight: 700, marginBottom: 8 }}>{"Ti\u1EBFp t\u1EE5c xem"}</div>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 700 }}>{"Ti\u1EBFp t\u1EE5c xem"}</span>
+                    <button className="pill-btn danger" style={{ height: 26, fontSize: 11, padding: "0 10px" }} onClick={clearAllContinueWatching}>{"X\u00F3a t\u1EA5t c\u1EA3"}</button>
+                  </div>
                   <div style={{ display: "flex", gap: 12, overflowX: "auto", paddingBottom: 4 }}>
                     {continueWatching.map(({ video, progress }) => {
                       const pct = Math.round((progress.positionSec / progress.durationSec) * 100);
@@ -758,7 +905,7 @@ export const App: React.FC = () => {
                         <div
                           key={video.id}
                           className="folder-tile"
-                          style={{ minWidth: 210, maxWidth: 210 }}
+                          style={{ minWidth: 210, maxWidth: 210, position: "relative" }}
                           onClick={() => openVideo(video, library.videos.filter(v => v.folderPath === video.folderPath))}
                         >
                           <VideoThumb
@@ -768,6 +915,7 @@ export const App: React.FC = () => {
                             progressPercent={pct}
                             style={{ width: "100%", height: 108, borderRadius: 0 }}
                           />
+                          <button className="icon-btn danger" style={{ position: "absolute", top: 6, right: 6, width: 24, height: 24, background: "rgba(0,0,0,0.62)", color: "#fff" }} title="X\u00F3a kh\u1ECFi Ti\u1EBFp t\u1EE5c xem" onClick={(e) => { e.stopPropagation(); removeContinueWatching(video.path); }}><X size={12} /></button>
                           <div style={{ padding: "8px 10px" }}>
                             <div style={{ fontWeight: 600, fontSize: 12.5, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                               {video.displayName}
@@ -866,6 +1014,51 @@ export const App: React.FC = () => {
                     {`${displayedVideos.length} video`}
                   </span>
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    {!selectedFolderPath && libFilter === "watch_later" && state.watchLater.length > 0 && (
+                      <button
+                        className="pill-btn danger"
+                        style={{ height: 30, fontSize: 11.5 }}
+                        onClick={() => {
+                          if (!window.confirm("X\u00F3a to\u00E0n b\u1ED9 danh s\u00E1ch Xem sau?")) return;
+                          persistState({ ...state, watchLater: [] });
+                          showToast("\u0110\u00E3 x\u00F3a danh s\u00E1ch Xem sau");
+                        }}
+                      >
+                        <Trash2 size={13} />
+                        <span>{"X\u00F3a t\u1EA5t c\u1EA3"}</span>
+                      </button>
+                    )}
+                    {!selectedFolderPath && libFilter === "history" && state.history.length > 0 && (
+                      <button
+                        className="pill-btn danger"
+                        style={{ height: 30, fontSize: 11.5 }}
+                        onClick={() => {
+                          if (!window.confirm("X\u00F3a to\u00E0n b\u1ED9 L\u1ECBch s\u1EED xem? (Kh\u00F4ng x\u00F3a file video g\u1ED1c)")) return;
+                          persistState({ ...state, history: [] });
+                          showToast("\u0110\u00E3 x\u00F3a L\u1ECBch s\u1EED xem");
+                        }}
+                      >
+                        <Trash2 size={13} />
+                        <span>{"X\u00F3a l\u1ECBch s\u1EED"}</span>
+                      </button>
+                    )}
+                    {displayedVideos.length > 0 && (
+                      <button
+                        className={`pill-btn ${multiSelectMode ? "active" : ""}`}
+                        style={{ height: 30, fontSize: 11.5 }}
+                        onClick={() => {
+                          if (multiSelectMode) {
+                            setMultiSelectMode(false);
+                            setSelectedPaths([]);
+                          } else {
+                            setMultiSelectMode(true);
+                          }
+                        }}
+                      >
+                        <CheckSquare size={13} />
+                        <span>{multiSelectMode ? `H\u1EE7y ch\u1ECDn (${selectedPaths.length})` : "Ch\u1ECDn nhi\u1EC1u"}</span>
+                      </button>
+                    )}
                     {selectedFolderPath && (
                       <button
                         className="pill-btn"
@@ -906,7 +1099,7 @@ export const App: React.FC = () => {
                       const saved = state.positions[v.path];
                       const pct = saved && saved.durationSec > 10 ? Math.round((saved.positionSec / saved.durationSec) * 100) : 0;
                       return (
-                        <div key={v.id} className="cinema-poster-card" onClick={() => openVideo(v, displayedVideos)}>
+                        <div key={v.id} className={`cinema-poster-card ${selectedPaths.includes(v.path) ? "selected-card" : ""}`} onClick={(e) => handleVideoCardClick(e, v, displayedVideos)}>
                           <VideoThumb
                             path={v.path}
                             modifiedMs={v.modifiedMs}
@@ -953,7 +1146,7 @@ export const App: React.FC = () => {
                       const pct = saved && saved.durationSec > 10 ? Math.round((saved.positionSec / saved.durationSec) * 100) : 0;
                       const inLater = state.watchLater.includes(v.path);
                       return (
-                        <div key={v.id} className="folder-tile" onClick={() => openVideo(v, displayedVideos)}>
+                        <div key={v.id} className={`folder-tile ${selectedPaths.includes(v.path) ? "selected-card" : ""}`} onClick={(e) => handleVideoCardClick(e, v, displayedVideos)}>
                           <VideoThumb
                             path={v.path}
                             modifiedMs={v.modifiedMs}
@@ -981,6 +1174,9 @@ export const App: React.FC = () => {
                             >
                               <Clock size={13} />
                             </button>
+                            {!selectedFolderPath && libFilter === "history" && (
+                              <button className="icon-btn danger" style={{ width: 28, height: 28 }} title="X\u00F3a kh\u1ECFi l\u1ECBch s\u1EED" onClick={(e) => { e.stopPropagation(); removeHistoryItem(v.path); }}><X size={13} /></button>
+                            )}
                             <button
                               className="icon-btn"
                               style={{ width: 28, height: 28 }}
@@ -1006,7 +1202,7 @@ export const App: React.FC = () => {
                       const pct = saved && saved.durationSec > 10 ? Math.round((saved.positionSec / saved.durationSec) * 100) : 0;
                       const inLater = state.watchLater.includes(v.path);
                       return (
-                        <div key={v.id} className="media-card" onClick={() => openVideo(v, displayedVideos)}>
+                        <div key={v.id} className={`media-card ${selectedPaths.includes(v.path) ? "selected-card" : ""}`} onClick={(e) => handleVideoCardClick(e, v, displayedVideos)}>
                           <VideoThumb
                             path={v.path}
                             modifiedMs={v.modifiedMs}
@@ -1033,6 +1229,9 @@ export const App: React.FC = () => {
                           >
                             <Clock size={15} />
                           </button>
+                          {!selectedFolderPath && libFilter === "history" && (
+                            <button className="icon-btn danger" title="X\u00F3a kh\u1ECFi l\u1ECBch s\u1EED" onClick={(e) => { e.stopPropagation(); removeHistoryItem(v.path); }}><X size={14} /></button>
+                          )}
                           <button
                             className="icon-btn"
                             title="T\u00F9y ch\u1ECDn t\u1EC7p"
@@ -1197,6 +1396,20 @@ export const App: React.FC = () => {
                   </div>
                 ))
               )}
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingTop: 8, borderTop: "1px solid var(--card-border)", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>{"B\u1ED9 nh\u1EDB \u0111\u1EC7m \u1EA3nh thu nh\u1ECF (Thumbnail Cache)"}</span>
+                <button
+                  className="pill-btn"
+                  style={{ height: 30, fontSize: 11.5 }}
+                  onClick={async () => {
+                    const freed = await invoke<number>("clear_thumbnail_cache").catch(() => 0);
+                    showToast(`\u0110\u00E3 d\u1ECDn ${formatBytes(freed)} cache Thumbnail`);
+                  }}
+                >
+                  <Trash2 size={13} />
+                  <span>{"D\u1ECDn cache Thumbnail"}</span>
+                </button>
+              </div>
             </div>
 
             {/* Thẻ Local LAN Server (Chia sẻ kho phim PC sang Android & Trình duyệt Wi-Fi) */}
@@ -1680,6 +1893,111 @@ export const App: React.FC = () => {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Multi-Select Floating Action Bar */}
+      {activeTab === "library" && multiSelectMode && selectedPaths.length > 0 && (
+        <div className="multiselect-bar optical-glass">
+          <span className="badge">{`\u0110\u00E3 ch\u1ECDn ${selectedPaths.length}`}</span>
+          <button
+            className="pill-btn"
+            style={{ height: 30, fontSize: 11.5 }}
+            onClick={() => setSelectedPaths(displayedVideos.map((v) => v.path))}
+          >
+            {"Ch\u1ECDn t\u1EA5t c\u1EA3"}
+          </button>
+          <button
+            className="pill-btn"
+            style={{ height: 30, fontSize: 11.5 }}
+            onClick={() => {
+              const merged = Array.from(new Set([...selectedPaths, ...state.watchLater]));
+              persistState({ ...state, watchLater: merged });
+              setMultiSelectMode(false);
+              setSelectedPaths([]);
+              showToast(`\u0110\u00E3 th\u00EAm ${selectedPaths.length} video v\u00E0o Xem sau`);
+            }}
+          >
+            <Clock size={13} />
+            <span>{"Xem sau"}</span>
+          </button>
+          <button
+            className="pill-btn"
+            style={{ height: 30, fontSize: 11.5 }}
+            onClick={async () => {
+              const dest = await invoke<string | null>("pick_folder");
+              if (!dest) return;
+              let okCount = 0;
+              for (const p of selectedPaths) {
+                try {
+                  const np = await invoke<string>("fs_move_file", { srcPath: p, destDir: dest });
+                  migrateVideoPathInState(p, np);
+                  okCount++;
+                } catch {}
+              }
+              setMultiSelectMode(false);
+              setSelectedPaths([]);
+              refreshLibrary(state.customFolders);
+              showToast(`\u0110\u00E3 di chuy\u1EC3n ${okCount} video`);
+            }}
+          >
+            <FolderOpen size={13} />
+            <span>{"Di chuy\u1EC3n"}</span>
+          </button>
+          <button
+            className="pill-btn"
+            style={{ height: 30, fontSize: 11.5 }}
+            onClick={async () => {
+              const dest = await invoke<string | null>("pick_folder");
+              if (!dest) return;
+              let okCount = 0;
+              for (const p of selectedPaths) {
+                try {
+                  await invoke<string>("fs_copy_file", { srcPath: p, destDir: dest });
+                  okCount++;
+                } catch {}
+              }
+              setMultiSelectMode(false);
+              setSelectedPaths([]);
+              refreshLibrary(state.customFolders);
+              showToast(`\u0110\u00E3 sao ch\u00E9p ${okCount} video`);
+            }}
+          >
+            <Copy size={13} />
+            <span>{"Sao ch\u00E9p"}</span>
+          </button>
+          <button
+            className="pill-btn danger"
+            style={{ height: 30, fontSize: 11.5 }}
+            onClick={async () => {
+              if (!window.confirm(`Chuy\u1EC3n ${selectedPaths.length} video v\u00E0o Th\u00F9ng r\u00E1c?`)) return;
+              let okCount = 0;
+              for (const p of selectedPaths) {
+                try {
+                  await invoke("fs_delete_file", { path: p, permanent: false });
+                  migrateVideoPathInState(p, null);
+                  okCount++;
+                } catch {}
+              }
+              setMultiSelectMode(false);
+              setSelectedPaths([]);
+              refreshLibrary(state.customFolders);
+              showToast(`\u0110\u00E3 chuy\u1EC3n ${okCount} video v\u00E0o Th\u00F9ng r\u00E1c`);
+            }}
+          >
+            <Trash2 size={13} />
+            <span>{"X\u00F3a"}</span>
+          </button>
+          <button
+            className="icon-btn"
+            style={{ width: 28, height: 28 }}
+            onClick={() => {
+              setMultiSelectMode(false);
+              setSelectedPaths([]);
+            }}
+          >
+            <X size={13} />
+          </button>
         </div>
       )}
 

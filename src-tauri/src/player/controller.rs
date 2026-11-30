@@ -18,6 +18,21 @@ pub struct AudioTrackInfo {
     pub selected: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoNerdStats {
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub width: i64,
+    pub height: i64,
+    pub fps: f64,
+    pub video_bitrate_kbps: f64,
+    pub audio_bitrate_kbps: f64,
+    pub hwdec_current: String,
+    pub audio_channels: String,
+    pub dropped_frames: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackInitOptions {
@@ -51,6 +66,10 @@ pub struct PlaybackInitOptions {
     pub mirror: bool,
     #[serde(default = "def_zoom")]
     pub zoom_percent: i32,
+    #[serde(default)]
+    pub sub_delay: f64,
+    #[serde(default)]
+    pub audio_delay: f64,
 }
 
 fn def_vol() -> f64 { 100.0 }
@@ -79,6 +98,8 @@ impl Default for PlaybackInitOptions {
             brightness: 0,
             mirror: false,
             zoom_percent: 100,
+            sub_delay: 0.0,
+            audio_delay: 0.0,
         }
     }
 }
@@ -106,6 +127,8 @@ pub struct PlayerSnapshot {
     pub sub_visible: bool,
     pub sub_scale: f64,
     pub sub_color: String,
+    pub sub_delay: f64,
+    pub audio_delay: f64,
     pub eq_bands: Vec<f32>,
     pub aspect_mode: String,
     pub eof_reached: bool,
@@ -136,6 +159,8 @@ impl Default for PlayerSnapshot {
             sub_visible: true,
             sub_scale: 1.0,
             sub_color: "#FFFFFF".to_string(),
+            sub_delay: 0.0,
+            audio_delay: 0.0,
             eq_bands: vec![0.0; 5],
             aspect_mode: "fit".to_string(),
             eof_reached: false,
@@ -160,6 +185,8 @@ struct MpvStateInner {
     sub_visible: bool,
     sub_scale: f64,
     sub_color: String,
+    sub_delay: f64,
+    audio_delay: f64,
     eq_bands: Vec<f32>,
     aspect_mode: String,
     audio_downmix_stereo: bool,
@@ -186,6 +213,8 @@ impl Default for MpvStateInner {
             sub_visible: true,
             sub_scale: 1.0,
             sub_color: "#FFFFFF".to_string(),
+            sub_delay: 0.0,
+            audio_delay: 0.0,
             eq_bands: vec![0.0, 0.0, 0.0, 0.0, 0.0],
             aspect_mode: "fit".to_string(),
             audio_downmix_stereo: true,
@@ -330,6 +359,8 @@ impl PlayerController {
         let bri = opts.brightness.clamp(-100, 100);
         let mirror = opts.mirror;
         let zoom = opts.zoom_percent.clamp(100, 400);
+        let sub_delay = opts.sub_delay.clamp(-30.0, 30.0);
+        let audio_delay = opts.audio_delay.clamp(-10.0, 10.0);
         let aid_str = match opts.audio_track_id {
             Some(aid) if aid > 0 => aid.to_string(),
             _ => "auto".to_string(),
@@ -346,6 +377,8 @@ impl PlayerController {
             let _ = mpv.set_flag("sub-visibility", sub_vis);
             let _ = mpv.set_double("sub-scale", sub_sc);
             let _ = mpv.set_string("sub-color", &sub_col);
+            let _ = mpv.set_double("sub-delay", sub_delay);
+            let _ = mpv.set_double("audio-delay", audio_delay);
             apply_video_filters_to_mpv(mpv, sat, con, bri, mirror, zoom, &aspect);
             let _ = mpv.set_string("ab-loop-a", "no");
             let _ = mpv.set_string("ab-loop-b", "no");
@@ -369,6 +402,8 @@ impl PlayerController {
         inner.sub_visible = sub_vis;
         inner.sub_scale = sub_sc;
         inner.sub_color = sub_col;
+        inner.sub_delay = sub_delay;
+        inner.audio_delay = audio_delay;
         inner.eq_bands = eq_norm;
         inner.aspect_mode = aspect;
         inner.audio_downmix_stereo = downmix;
@@ -391,6 +426,8 @@ impl PlayerController {
             cached.sub_visible = sub_vis;
             cached.sub_scale = sub_sc;
             cached.sub_color = inner.sub_color.clone();
+            cached.sub_delay = sub_delay;
+            cached.audio_delay = audio_delay;
             cached.eq_bands = inner.eq_bands.clone();
             cached.aspect_mode = inner.aspect_mode.clone();
             cached.audio_downmix_stereo = downmix;
@@ -432,6 +469,12 @@ impl PlayerController {
         Ok(paused)
     }
 
+    pub fn set_pause(&self, paused: bool) -> Result<(), String> {
+        let inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        mpv.set_flag("pause", paused)
+    }
+
     pub fn seek_absolute(&self, sec: f64) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
         let clamped = sec.max(0.0);
@@ -471,6 +514,28 @@ impl PlayerController {
         let inner = self.inner.lock().map_err(|e| e.to_string())?;
         let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
         mpv.set_double("speed", speed.clamp(0.25, 4.0))
+    }
+
+    pub fn set_sub_delay(&self, delay_sec: f64) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let clamped = (delay_sec.clamp(-30.0, 30.0) * 100.0).round() / 100.0;
+        {
+            let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+            mpv.set_double("sub-delay", clamped)?;
+        }
+        inner.sub_delay = clamped;
+        Ok(())
+    }
+
+    pub fn set_audio_delay(&self, delay_sec: f64) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let clamped = (delay_sec.clamp(-10.0, 10.0) * 100.0).round() / 100.0;
+        {
+            let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+            mpv.set_double("audio-delay", clamped)?;
+        }
+        inner.audio_delay = clamped;
+        Ok(())
     }
 
     pub fn set_audio_track(&self, aid: i64) -> Result<(), String> {
@@ -615,6 +680,30 @@ impl PlayerController {
         Ok(out_str)
     }
 
+    pub fn get_nerd_stats(&self) -> VideoNerdStats {
+        let Ok(inner) = self.inner.try_lock() else {
+            return VideoNerdStats::default();
+        };
+        let Some(mpv) = &inner.mpv else {
+            return VideoNerdStats::default();
+        };
+        VideoNerdStats {
+            video_codec: mpv.get_string("video-codec").unwrap_or_else(|| "N/A".to_string()),
+            audio_codec: mpv.get_string("audio-codec-name").unwrap_or_else(|| "N/A".to_string()),
+            width: mpv.get_i64("dwidth").unwrap_or(0),
+            height: mpv.get_i64("dheight").unwrap_or(0),
+            fps: mpv
+                .get_double("estimated-vf-fps")
+                .or_else(|| mpv.get_double("container-fps"))
+                .unwrap_or(0.0),
+            video_bitrate_kbps: mpv.get_double("video-bitrate").unwrap_or(0.0) / 1000.0,
+            audio_bitrate_kbps: mpv.get_double("audio-bitrate").unwrap_or(0.0) / 1000.0,
+            hwdec_current: mpv.get_string("hwdec-current").unwrap_or_else(|| "software".to_string()),
+            audio_channels: mpv.get_string("audio-params/channels").unwrap_or_else(|| "stereo".to_string()),
+            dropped_frames: mpv.get_i64("frame-drop-count").unwrap_or(0),
+        }
+    }
+
     pub fn set_mini_player(&self, window: &WebviewWindow, enable: bool) -> Result<bool, String> {
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
         let (vw, vh) = if let Some(mpv) = &inner.mpv {
@@ -737,6 +826,8 @@ impl PlayerController {
             sub_visible: inner.sub_visible,
             sub_scale: inner.sub_scale,
             sub_color: inner.sub_color.clone(),
+            sub_delay: inner.sub_delay,
+            audio_delay: inner.audio_delay,
             eq_bands: inner.eq_bands.clone(),
             aspect_mode: inner.aspect_mode.clone(),
             eof_reached: eof,
