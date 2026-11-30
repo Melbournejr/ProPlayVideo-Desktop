@@ -85,6 +85,12 @@ impl MpvHandle {
                 ("vo", "gpu"),
                 ("gpu-api", "d3d11"),
                 ("hwdec", "auto-safe"),
+                ("ao", "wasapi"),
+                ("audio-exclusive", "no"),
+                ("audio-spdif", ""),
+                ("audio-channels", "stereo"),
+                ("audio-normalize-downmix", "yes"),
+                ("aid", "auto"),
                 ("idle", "yes"),
                 ("keep-open", "yes"),
                 ("osc", "no"),
@@ -186,7 +192,6 @@ impl MpvHandle {
         if rc >= 0 { Some(out != 0) } else { None }
     }
 
-    #[allow(dead_code)]
     pub fn get_string(&self, name: &str) -> Option<String> {
         let cn = CString::new(name).ok()?;
         let ptr = unsafe { (self.mpv_get_property_string)(self.ctx, cn.as_ptr()) };

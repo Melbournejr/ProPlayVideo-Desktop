@@ -667,6 +667,42 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             </button>
           </div>
 
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10, paddingTop: 8, borderTop: "1px solid rgba(255,255,255,0.12)" }}>
+            <button
+              className={`pill-btn ${snap?.audioDownmixStereo ? "active" : ""}`}
+              style={{ height: 28, fontSize: 11.5 }}
+              onClick={() => {
+                const next = !(snap?.audioDownmixStereo ?? true);
+                invoke("mpv_set_audio_downmix", { stereo: next });
+                flashToast(next ? "\u0110\u00E3 b\u1EADt tr\u1ED9n Stereo 2.0" : "\u00C2m thanh g\u1ED1c \u0111a k\u00EAnh");
+              }}
+            >
+              <Volume2 size={13} />
+              <span>{snap?.audioDownmixStereo ? "Tr\u1ED9n Stereo 2.0: B\u1EACT" : "Tr\u1ED9n Stereo 2.0: T\u1EAET"}</span>
+            </button>
+
+            {(snap?.audioTracks ?? []).map((tr) => {
+              const labelParts = [
+                tr.title || (tr.lang ? tr.lang.toUpperCase() : `Track ${tr.id}`),
+                tr.codec ? tr.codec.toUpperCase() : "",
+                tr.channels > 0 ? `${tr.channels}ch` : ""
+              ].filter(Boolean);
+              return (
+                <button
+                  key={tr.id}
+                  className={`pill-btn ${tr.selected ? "active" : ""}`}
+                  style={{ height: 28, fontSize: 11.5 }}
+                  onClick={() => {
+                    invoke("mpv_set_audio_track", { aid: tr.id });
+                    flashToast(`\u00C2m thanh: ${labelParts.join(" ")}`);
+                  }}
+                >
+                  {labelParts.join(" \u2022 ")}
+                </button>
+              );
+            })}
+          </div>
+
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 12 }}>
             <span>{"C\u1EE1 & M\u00E0u:"}</span>
             {[

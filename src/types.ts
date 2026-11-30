@@ -51,6 +51,15 @@ export interface AppPersistedState {
   history: string[];
 }
 
+export interface AudioTrackInfo {
+  id: number;
+  title: string;
+  lang: string;
+  codec: string;
+  channels: number;
+  selected: boolean;
+}
+
 export interface PlayerSnapshot {
   active: boolean;
   isPlaying: boolean;
@@ -74,7 +83,10 @@ export interface PlayerSnapshot {
   eqBands: number[];
   aspectMode: string;
   eofReached: boolean;
+  audioTracks: AudioTrackInfo[];
+  audioDownmixStereo: boolean;
 }
+
 export interface OtaCheckResult {
   currentVersion: string;
   latestVersion: string;

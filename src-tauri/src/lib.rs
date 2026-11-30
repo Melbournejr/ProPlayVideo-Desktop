@@ -7,7 +7,7 @@ use library::scanner::{
     LibraryScanResult,
 };
 use player::controller::{PlayerController, PlayerSnapshot};
-use tauri::{AppHandle, Manager, ResizeDirection, State, WebviewWindow};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 use updater::ota::{OtaCheckResult, OtaDownloadStatus, OtaManager};
 
 #[cfg(target_os = "windows")]
@@ -39,6 +39,59 @@ fn apply_native_rounded_corners(window: &WebviewWindow) {
 
 #[cfg(not(target_os = "windows"))]
 fn apply_native_rounded_corners(_window: &WebviewWindow) {}
+
+#[cfg(target_os = "windows")]
+fn trigger_native_resize(window: &WebviewWindow, direction: &str) -> Result<(), String> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn ReleaseCapture() -> i32;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    let ht: usize = match direction {
+        "w" => 10,  // HTLEFT
+        "e" => 11,  // HTRIGHT
+        "n" => 12,  // HTTOP
+        "nw" => 13, // HTTOPLEFT
+        "ne" => 14, // HTTOPRIGHT
+        "s" => 15,  // HTBOTTOM
+        "sw" => 16, // HTBOTTOMLEFT
+        "se" => 17, // HTBOTTOMRIGHT
+        _ => return Err("Invalid resize direction".to_string()),
+    };
+
+    let handle = window.window_handle().map_err(|e| e.to_string())?;
+    let hwnd_val: isize = match handle.as_raw() {
+        RawWindowHandle::Win32(h) => h.hwnd.get(),
+        _ => return Err("Not a Win32 window".to_string()),
+    };
+
+    window
+        .run_on_main_thread(move || unsafe {
+            let mut pt = Point { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let lparam = ((pt.y as isize & 0xFFFF) << 16) | (pt.x as isize & 0xFFFF);
+            ReleaseCapture();
+            // WM_NCLBUTTONDOWN = 0x00A1
+            PostMessageW(hwnd_val as *mut c_void, 0x00A1, ht, lparam);
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn trigger_native_resize(_window: &WebviewWindow, _direction: &str) -> Result<(), String> {
+    Ok(())
+}
 
 #[tauri::command]
 fn get_app_version() -> String {
@@ -142,6 +195,16 @@ fn mpv_set_speed(ctrl: State<'_, PlayerController>, speed: f64) -> Result<(), St
 }
 
 #[tauri::command]
+fn mpv_set_audio_track(ctrl: State<'_, PlayerController>, aid: i64) -> Result<(), String> {
+    ctrl.set_audio_track(aid)
+}
+
+#[tauri::command]
+fn mpv_set_audio_downmix(ctrl: State<'_, PlayerController>, stereo: bool) -> Result<(), String> {
+    ctrl.set_audio_downmix(stereo)
+}
+
+#[tauri::command]
 fn mpv_set_ab_loop(ctrl: State<'_, PlayerController>, point: String) -> Result<(), String> {
     ctrl.set_ab_loop(&point)
 }
@@ -229,18 +292,7 @@ fn win_is_maximized(window: WebviewWindow) -> bool {
 
 #[tauri::command]
 fn win_start_resize(window: WebviewWindow, direction: String) -> Result<(), String> {
-    let dir = match direction.as_str() {
-        "n" => ResizeDirection::North,
-        "s" => ResizeDirection::South,
-        "e" => ResizeDirection::East,
-        "w" => ResizeDirection::West,
-        "ne" => ResizeDirection::NorthEast,
-        "nw" => ResizeDirection::NorthWest,
-        "se" => ResizeDirection::SouthEast,
-        "sw" => ResizeDirection::SouthWest,
-        _ => return Err("Invalid resize direction".to_string()),
-    };
-    window.start_resize_dragging(dir).map_err(|e| e.to_string())
+    trigger_native_resize(&window, &direction)
 }
 
 #[tauri::command]
@@ -306,6 +358,8 @@ pub fn run() {
             mpv_frame_step,
             mpv_set_volume,
             mpv_set_speed,
+            mpv_set_audio_track,
+            mpv_set_audio_downmix,
             mpv_set_ab_loop,
             mpv_set_video_filters,
             mpv_set_eq_bands,

@@ -8,6 +8,17 @@ use tauri::{LogicalSize, WebviewWindow};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AudioTrackInfo {
+    pub id: i64,
+    pub title: String,
+    pub lang: String,
+    pub codec: String,
+    pub channels: i64,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlayerSnapshot {
     pub active: bool,
     pub is_playing: bool,
@@ -31,6 +42,8 @@ pub struct PlayerSnapshot {
     pub eq_bands: Vec<f32>,
     pub aspect_mode: String,
     pub eof_reached: bool,
+    pub audio_tracks: Vec<AudioTrackInfo>,
+    pub audio_downmix_stereo: bool,
 }
 
 struct MpvStateInner {
@@ -50,6 +63,7 @@ struct MpvStateInner {
     sub_color: String,
     eq_bands: Vec<f32>,
     aspect_mode: String,
+    audio_downmix_stereo: bool,
 }
 
 impl Default for MpvStateInner {
@@ -71,6 +85,7 @@ impl Default for MpvStateInner {
             sub_color: "#FFFFFF".to_string(),
             eq_bands: vec![0.0, 0.0, 0.0, 0.0, 0.0],
             aspect_mode: "fit".to_string(),
+            audio_downmix_stereo: true,
         }
     }
 }
@@ -85,6 +100,26 @@ impl Default for PlayerController {
             inner: Mutex::new(MpvStateInner::default()),
         }
     }
+}
+
+fn collect_audio_tracks(mpv: &MpvHandle) -> Vec<AudioTrackInfo> {
+    let count = mpv.get_i64("track-list/count").unwrap_or(0).clamp(0, 64);
+    let mut out = Vec::new();
+    for i in 0..count {
+        let t_type = mpv.get_string(&format!("track-list/{i}/type")).unwrap_or_default();
+        if t_type != "audio" {
+            continue;
+        }
+        out.push(AudioTrackInfo {
+            id: mpv.get_i64(&format!("track-list/{i}/id")).unwrap_or(0),
+            title: mpv.get_string(&format!("track-list/{i}/title")).unwrap_or_default(),
+            lang: mpv.get_string(&format!("track-list/{i}/lang")).unwrap_or_default(),
+            codec: mpv.get_string(&format!("track-list/{i}/codec")).unwrap_or_default(),
+            channels: mpv.get_i64(&format!("track-list/{i}/demux-channel-count")).unwrap_or(0),
+            selected: mpv.get_flag(&format!("track-list/{i}/selected")).unwrap_or(false),
+        });
+    }
+    out
 }
 
 impl PlayerController {
@@ -102,16 +137,21 @@ impl PlayerController {
 
     pub fn play(&self, window: &WebviewWindow, target: &str, start_sec: f64) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
-        let mpv = Self::ensure_mpv(&mut inner, window)?;
-        mpv.command(&["loadfile", target, "replace"])?;
-        let _ = mpv.set_flag("pause", false);
-        if start_sec > 2.0 {
-            let _ = mpv.set_double("start", start_sec);
-            let s = format!("{start_sec:.2}");
-            let _ = mpv.command(&["seek", &s, "absolute"]);
+        let downmix = inner.audio_downmix_stereo;
+        {
+            let mpv = Self::ensure_mpv(&mut inner, window)?;
+            let _ = mpv.set_string("aid", "auto");
+            let _ = mpv.set_string("audio-channels", if downmix { "stereo" } else { "auto-safe" });
+            mpv.command(&["loadfile", target, "replace"])?;
+            let _ = mpv.set_flag("pause", false);
+            if start_sec > 2.0 {
+                let _ = mpv.set_double("start", start_sec);
+                let s = format!("{start_sec:.2}");
+                let _ = mpv.command(&["seek", &s, "absolute"]);
+            }
+            let _ = mpv.set_string("ab-loop-a", "no");
+            let _ = mpv.set_string("ab-loop-b", "no");
         }
-        let _ = mpv.set_string("ab-loop-a", "no");
-        let _ = mpv.set_string("ab-loop-b", "no");
         inner.active = true;
         inner.ab_loop_a = None;
         inner.ab_loop_b = None;
@@ -173,29 +213,54 @@ impl PlayerController {
         mpv.set_double("speed", speed.clamp(0.25, 4.0))
     }
 
+    pub fn set_audio_track(&self, aid: i64) -> Result<(), String> {
+        let inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        mpv.set_string("aid", &aid.to_string())
+    }
+
+    pub fn set_audio_downmix(&self, stereo: bool) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        {
+            let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+            mpv.set_string("audio-channels", if stereo { "stereo" } else { "auto-safe" })?;
+        }
+        inner.audio_downmix_stereo = stereo;
+        Ok(())
+    }
+
     pub fn set_ab_loop(&self, point: &str) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
-        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
-        let now = mpv.get_double("time-pos").unwrap_or(0.0);
-        match point {
-            "a" => {
-                mpv.set_double("ab-loop-a", now)?;
-                inner.ab_loop_a = Some(now);
-            }
-            "b" => {
-                let need_a = inner.ab_loop_a.is_none();
-                if need_a {
-                    let _ = mpv.set_double("ab-loop-a", 0.0);
+        let need_a = inner.ab_loop_a.is_none();
+        let now = {
+            let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+            let pos = mpv.get_double("time-pos").unwrap_or(0.0);
+            match point {
+                "a" => {
+                    mpv.set_double("ab-loop-a", pos)?;
                 }
-                mpv.set_double("ab-loop-b", now)?;
+                "b" => {
+                    if need_a {
+                        let _ = mpv.set_double("ab-loop-a", 0.0);
+                    }
+                    mpv.set_double("ab-loop-b", pos)?;
+                }
+                _ => {
+                    let _ = mpv.set_string("ab-loop-a", "no");
+                    let _ = mpv.set_string("ab-loop-b", "no");
+                }
+            }
+            pos
+        };
+        match point {
+            "a" => inner.ab_loop_a = Some(now),
+            "b" => {
                 if need_a {
                     inner.ab_loop_a = Some(0.0);
                 }
                 inner.ab_loop_b = Some(now);
             }
             _ => {
-                let _ = mpv.set_string("ab-loop-a", "no");
-                let _ = mpv.set_string("ab-loop-b", "no");
                 inner.ab_loop_a = None;
                 inner.ab_loop_b = None;
             }
@@ -213,34 +278,34 @@ impl PlayerController {
         aspect_mode: &str,
     ) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
-        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
         let sat = saturation.clamp(-100, 100);
         let con = contrast.clamp(-100, 100);
         let bri = brightness.clamp(-100, 100);
         let z = zoom_percent.clamp(100, 400);
+        {
+            let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+            let _ = mpv.set_double("saturation", sat as f64);
+            let _ = mpv.set_double("contrast", con as f64);
+            let _ = mpv.set_double("brightness", bri as f64);
+            let _ = mpv.set_string("vf", if mirror { "hflip" } else { "" });
+            let log2_zoom = (z as f64 / 100.0).log2();
+            let _ = mpv.set_double("video-zoom", log2_zoom);
 
-        let _ = mpv.set_double("saturation", sat as f64);
-        let _ = mpv.set_double("contrast", con as f64);
-        let _ = mpv.set_double("brightness", bri as f64);
-        let _ = mpv.set_string("vf", if mirror { "hflip" } else { "" });
-        let log2_zoom = (z as f64 / 100.0).log2();
-        let _ = mpv.set_double("video-zoom", log2_zoom);
-
-        match aspect_mode {
-            "zoom" => {
-                let _ = mpv.set_double("panscan", 1.0);
-                let _ = mpv.set_string("keepaspect", "yes");
-            }
-            "fill" => {
-                let _ = mpv.set_double("panscan", 0.0);
-                let _ = mpv.set_string("keepaspect", "no");
-            }
-            _ => {
-                let _ = mpv.set_double("panscan", 0.0);
-                let _ = mpv.set_string("keepaspect", "yes");
+            match aspect_mode {
+                "zoom" => {
+                    let _ = mpv.set_double("panscan", 1.0);
+                    let _ = mpv.set_string("keepaspect", "yes");
+                }
+                "fill" => {
+                    let _ = mpv.set_double("panscan", 0.0);
+                    let _ = mpv.set_string("keepaspect", "no");
+                }
+                _ => {
+                    let _ = mpv.set_double("panscan", 0.0);
+                    let _ = mpv.set_string("keepaspect", "yes");
+                }
             }
         }
-
         inner.saturation = sat;
         inner.contrast = con;
         inner.brightness = bri;
@@ -252,23 +317,24 @@ impl PlayerController {
 
     pub fn set_eq_bands(&self, bands: Vec<f32>) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
-        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
         let freqs = [60, 230, 910, 3600, 14000];
         let norm: Vec<f32> = (0..5)
             .map(|i| bands.get(i).copied().unwrap_or(0.0).clamp(-12.0, 12.0))
             .collect();
-
-        let is_flat = norm.iter().all(|g| g.abs() < 0.2);
-        if is_flat {
-            let _ = mpv.set_string("af", "");
-        } else {
-            let chain: Vec<String> = freqs
-                .iter()
-                .zip(norm.iter())
-                .map(|(f, g)| format!("equalizer=f={f}:width_type=o:w=1:g={g:.1}"))
-                .collect();
-            let af = format!("lavfi=[{}]", chain.join(","));
-            let _ = mpv.set_string("af", &af);
+        {
+            let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+            let is_flat = norm.iter().all(|g| g.abs() < 0.2);
+            if is_flat {
+                let _ = mpv.set_string("af", "");
+            } else {
+                let chain: Vec<String> = freqs
+                    .iter()
+                    .zip(norm.iter())
+                    .map(|(f, g)| format!("equalizer=f={f}:width_type=o:w=1:g={g:.1}"))
+                    .collect();
+                let af = format!("lavfi=[{}]", chain.join(","));
+                let _ = mpv.set_string("af", &af);
+            }
         }
         inner.eq_bands = norm;
         Ok(())
@@ -276,11 +342,13 @@ impl PlayerController {
 
     pub fn set_subtitle_style(&self, visible: bool, scale: f64, color: &str) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
-        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
-        let _ = mpv.set_flag("sub-visibility", visible);
         let sc = scale.clamp(0.5, 2.5);
-        let _ = mpv.set_double("sub-scale", sc);
-        let _ = mpv.set_string("sub-color", color);
+        {
+            let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+            let _ = mpv.set_flag("sub-visibility", visible);
+            let _ = mpv.set_double("sub-scale", sc);
+            let _ = mpv.set_string("sub-color", color);
+        }
         inner.sub_visible = visible;
         inner.sub_scale = sc;
         inner.sub_color = color.to_string();
@@ -289,9 +357,11 @@ impl PlayerController {
 
     pub fn add_subtitle_file(&self, path: &str) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
-        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
-        mpv.command(&["sub-add", path, "select"])?;
-        let _ = mpv.set_flag("sub-visibility", true);
+        {
+            let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+            mpv.command(&["sub-add", path, "select"])?;
+            let _ = mpv.set_flag("sub-visibility", true);
+        }
         inner.sub_visible = true;
         Ok(())
     }
@@ -330,18 +400,15 @@ impl PlayerController {
             let _ = window.unmaximize();
             let _ = window.set_always_on_top(true);
 
-            // Tu dong doi dang cua so Mini Player theo video Doc / Ngang
             let ratio = if vw > 0 && vh > 0 {
                 (vw as f64 / vh as f64).clamp(0.45, 2.35)
             } else {
                 16.0 / 9.0
             };
             let (target_w, target_h) = if ratio < 0.9 {
-                // Video Doc (9:16)
                 let h = 460.0;
                 ((h * ratio).clamp(260.0, 420.0), h)
             } else {
-                // Video Ngang (16:9)
                 let w = 440.0;
                 (w, (w / ratio).clamp(200.0, 360.0))
             };
@@ -383,6 +450,8 @@ impl PlayerController {
                 eq_bands: inner.eq_bands.clone(),
                 aspect_mode: inner.aspect_mode.clone(),
                 eof_reached: mpv.get_flag("eof-reached").unwrap_or(false),
+                audio_tracks: collect_audio_tracks(mpv),
+                audio_downmix_stereo: inner.audio_downmix_stereo,
             }
         } else {
             PlayerSnapshot {
@@ -408,6 +477,8 @@ impl PlayerController {
                 eq_bands: vec![0.0; 5],
                 aspect_mode: "fit".to_string(),
                 eof_reached: false,
+                audio_tracks: Vec::new(),
+                audio_downmix_stereo: inner.audio_downmix_stereo,
             }
         }
     }
