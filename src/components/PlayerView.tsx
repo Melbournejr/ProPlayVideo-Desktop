@@ -66,10 +66,26 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const hudHoveredRef = useRef(false);
   const lastSavedTick = useRef(0);
   const eofHandledRef = useRef(false);
+  const latestSnapRef = useRef<PlayerSnapshot | null>(null);
+  const openedAtRef = useRef<number>(Date.now());
+  const pollInFlightRef = useRef(false);
 
   const hasPlaylist = playlist.length > 1 && currentIndex >= 0;
   const hasPrev = hasPlaylist && currentIndex > 0;
   const hasNext = hasPlaylist && currentIndex < playlist.length - 1;
+
+  const persistIfValid = (overridePos?: number) => {
+    const s = latestSnapRef.current;
+    if (!s || !s.active || !s.positionValid || s.durationSec <= 5) return;
+    const pos = overridePos ?? s.positionSec;
+    if (startSec > 2 && Date.now() - openedAtRef.current < 2500 && pos < 2) return;
+    onProgressSave(target, pos, s.durationSec);
+  };
+
+  const switchWithSave = (nextIdx: number) => {
+    persistIfValid();
+    onSwitchIndex(nextIdx);
+  };
 
   const flashToast = (msg: string) => {
     setToast(msg);
@@ -92,38 +108,61 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
 
   useEffect(() => {
     eofHandledRef.current = false;
+    openedAtRef.current = Date.now();
+    latestSnapRef.current = null;
     setErrorMsg(null);
     invoke("mpv_play", { target, startSec }).catch((err) => {
       setErrorMsg(String(err));
     });
+    if (startSec > 2) {
+      flashToast(`Ti\u1EBFp t\u1EE5c t\u1EEB ${formatSec(startSec)}`);
+    }
     bumpHud();
   }, [target, startSec]);
 
   useEffect(() => {
+    const onUnload = () => persistIfValid();
+    window.addEventListener("beforeunload", onUnload);
+    return () => window.removeEventListener("beforeunload", onUnload);
+  }, [target, startSec, onProgressSave]);
+
+  useEffect(() => {
     const id = window.setInterval(async () => {
+      if (pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
       try {
         const s = await invoke<PlayerSnapshot>("mpv_get_snapshot");
+        latestSnapRef.current = s;
         setSnap(s);
         lastSavedTick.current += 1;
-        if (s.active && s.durationSec > 5 && lastSavedTick.current % 8 === 0) {
-          onProgressSave(target, s.positionSec, s.durationSec);
+        if (s.active && s.positionValid && s.durationSec > 5 && lastSavedTick.current % 6 === 0) {
+          if (!(startSec > 2 && Date.now() - openedAtRef.current < 2500 && s.positionSec < 2)) {
+            onProgressSave(target, s.positionSec, s.durationSec);
+          }
         }
-        if (s.eofReached && !eofHandledRef.current && hasNext) {
+        if (s.eofReached && !eofHandledRef.current) {
           eofHandledRef.current = true;
-          onSwitchIndex(currentIndex + 1);
+          if (s.durationSec > 5) {
+            onProgressSave(target, 0, s.durationSec);
+          }
+          if (hasNext) {
+            switchWithSave(currentIndex + 1);
+          }
         }
       } catch {
         // ignore polling error
+      } finally {
+        pollInFlightRef.current = false;
       }
     }, 250);
     return () => window.clearInterval(id);
-  }, [target, hasNext, currentIndex, onProgressSave, onSwitchIndex]);
+  }, [target, startSec, hasNext, currentIndex, onProgressSave, onSwitchIndex]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.code === "Space") {
         e.preventDefault();
-        invoke("mpv_toggle_pause");
+        invoke("mpv_toggle_pause").then(() => persistIfValid());
         bumpHud();
       } else if (e.code === "ArrowRight") {
         invoke("mpv_seek_relative", { deltaSec: 5 });
@@ -153,9 +192,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   }, [snap, modal]);
 
   const handleExit = async () => {
-    if (snap && snap.durationSec > 5) {
-      onProgressSave(target, snap.positionSec, snap.durationSec);
-    }
+    persistIfValid();
     await invoke("mpv_stop").catch(() => {});
     onBack();
   };
@@ -216,7 +253,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               disabled={hasPlaylist && !hasPrev}
               onClick={() => {
                 if (hasPlaylist) {
-                  if (hasPrev) onSwitchIndex(currentIndex - 1);
+                  if (hasPrev) switchWithSave(currentIndex - 1);
                 } else {
                   invoke("mpv_seek_relative", { deltaSec: -10 });
                 }
@@ -228,7 +265,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             <button
               className="icon-btn active"
               style={{ width: 38, height: 38 }}
-              onClick={() => invoke("mpv_toggle_pause")}
+              onClick={() => invoke("mpv_toggle_pause").then(() => persistIfValid())}
             >
               {snap?.isPlaying ? <Pause size={18} /> : <Play size={18} />}
             </button>
@@ -239,7 +276,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               disabled={hasPlaylist && !hasNext}
               onClick={() => {
                 if (hasPlaylist) {
-                  if (hasNext) onSwitchIndex(currentIndex + 1);
+                  if (hasNext) switchWithSave(currentIndex + 1);
                 } else {
                   invoke("mpv_seek_relative", { deltaSec: 10 });
                 }
@@ -253,7 +290,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             positionSec={snap?.positionSec ?? 0}
             durationSec={snap?.durationSec ?? 1}
             themeEngine={themeEngine}
-            onSeek={(sec) => invoke("mpv_seek_absolute", { sec })}
+            onSeek={(sec) => { invoke("mpv_seek_absolute", { sec }); persistIfValid(sec); }}
           />
         </div>
       </div>
@@ -288,7 +325,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         if (modal !== "none") {
           setModal("none");
         } else {
-          invoke("mpv_toggle_pause");
+          invoke("mpv_toggle_pause").then(() => persistIfValid());
           bumpHud();
         }
       }}
@@ -387,7 +424,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               positionSec={snap?.positionSec ?? 0}
               durationSec={snap?.durationSec ?? 1}
               themeEngine={themeEngine}
-              onSeek={(sec) => invoke("mpv_seek_absolute", { sec })}
+              onSeek={(sec) => { invoke("mpv_seek_absolute", { sec }); persistIfValid(sec); }}
             />
 
             {/* Compact Control Row */}
@@ -429,7 +466,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                   style={{ width: 30, height: 30, opacity: hasPlaylist && !hasPrev ? 0.35 : 1 }}
                   onClick={() => {
                     if (hasPlaylist) {
-                      if (hasPrev) onSwitchIndex(currentIndex - 1);
+                      if (hasPrev) switchWithSave(currentIndex - 1);
                     } else {
                       invoke("mpv_seek_relative", { deltaSec: -10 });
                     }
@@ -441,7 +478,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                 <button
                   className="icon-btn active"
                   style={{ width: 38, height: 38 }}
-                  onClick={() => invoke("mpv_toggle_pause")}
+                  onClick={() => invoke("mpv_toggle_pause").then(() => persistIfValid())}
                 >
                   {snap?.isPlaying ? <Pause size={18} /> : <Play size={18} />}
                 </button>
@@ -452,7 +489,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                   style={{ width: 30, height: 30, opacity: hasPlaylist && !hasNext ? 0.35 : 1 }}
                   onClick={() => {
                     if (hasPlaylist) {
-                      if (hasNext) onSwitchIndex(currentIndex + 1);
+                      if (hasNext) switchWithSave(currentIndex + 1);
                     } else {
                       invoke("mpv_seek_relative", { deltaSec: 10 });
                     }

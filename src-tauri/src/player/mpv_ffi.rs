@@ -54,7 +54,7 @@ impl MpvHandle {
         Err("Kh\u{00F4}ng t\u{00EC}m th\u{1EA5}y libmpv-2.dll c\u{1EA1}nh t\u{1EC7}p ch\u{1EA1}y".to_string())
     }
 
-    pub fn new(wid: i64) -> Result<Self, String> {
+    pub fn new(wid: i64, shader_cache_dir: Option<&str>) -> Result<Self, String> {
         let dll_path = Self::find_dll_path()?;
         unsafe {
             let lib = Library::new(&dll_path)
@@ -91,6 +91,10 @@ impl MpvHandle {
                 ("audio-channels", "stereo"),
                 ("audio-normalize-downmix", "yes"),
                 ("aid", "auto"),
+                ("cache", "yes"),
+                ("demuxer-readahead-secs", "10"),
+                ("demuxer-max-bytes", "64MiB"),
+                ("hr-seek", "yes"),
                 ("idle", "yes"),
                 ("keep-open", "yes"),
                 ("osc", "no"),
@@ -98,10 +102,16 @@ impl MpvHandle {
                 ("input-default-bindings", "no"),
                 ("input-vo-keyboard", "no"),
                 ("volume-max", "200"),
-                ("sub-auto", "fuzzy"),
+                ("sub-auto", "exact"),
             ];
             for (k, v) in opts {
                 if let (Ok(ck), Ok(cv)) = (CString::new(k), CString::new(v)) {
+                    mpv_set_option_string(ctx, ck.as_ptr(), cv.as_ptr());
+                }
+            }
+
+            if let Some(cache_dir) = shader_cache_dir {
+                if let (Ok(ck), Ok(cv)) = (CString::new("gpu-shader-cache-dir"), CString::new(cache_dir)) {
                     mpv_set_option_string(ctx, ck.as_ptr(), cv.as_ptr());
                 }
             }

@@ -7,12 +7,20 @@ use library::scanner::{
     LibraryScanResult,
 };
 use player::controller::{PlayerController, PlayerSnapshot};
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri::{AppHandle, LogicalSize, Manager, State, WebviewWindow};
 use updater::ota::{OtaCheckResult, OtaDownloadStatus, OtaManager};
+
+fn extract_win32_wid(window: &WebviewWindow) -> Result<i64, String> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.window_handle().map_err(|e| e.to_string())?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Ok(h.hwnd.get() as i64),
+        _ => Err("Ch\u{1EC9} h\u{1ED7} tr\u{1EE3} c\u{1EED}a s\u{1ED5} Windows Win32".to_string()),
+    }
+}
 
 #[cfg(target_os = "windows")]
 fn apply_native_rounded_corners(window: &WebviewWindow) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::c_void;
 
     #[link(name = "dwmapi")]
@@ -25,14 +33,11 @@ fn apply_native_rounded_corners(window: &WebviewWindow) {
         ) -> i32;
     }
 
-    if let Ok(handle) = window.window_handle() {
-        if let RawWindowHandle::Win32(h) = handle.as_raw() {
-            let hwnd = h.hwnd.get() as *mut c_void;
-            // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
-            let pref: u32 = 2;
-            unsafe {
-                DwmSetWindowAttribute(hwnd, 33, &pref as *const u32 as *const c_void, 4);
-            }
+    if let Ok(wid) = extract_win32_wid(window) {
+        let hwnd = wid as *mut c_void;
+        let pref: u32 = 2; // DWMWCP_ROUND
+        unsafe {
+            DwmSetWindowAttribute(hwnd, 33, &pref as *const u32 as *const c_void, 4);
         }
     }
 }
@@ -42,7 +47,6 @@ fn apply_native_rounded_corners(_window: &WebviewWindow) {}
 
 #[cfg(target_os = "windows")]
 fn trigger_native_resize(window: &WebviewWindow, direction: &str) -> Result<(), String> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -59,30 +63,24 @@ fn trigger_native_resize(window: &WebviewWindow, direction: &str) -> Result<(), 
     }
 
     let ht: usize = match direction {
-        "w" => 10,  // HTLEFT
-        "e" => 11,  // HTRIGHT
-        "n" => 12,  // HTTOP
-        "nw" => 13, // HTTOPLEFT
-        "ne" => 14, // HTTOPRIGHT
-        "s" => 15,  // HTBOTTOM
-        "sw" => 16, // HTBOTTOMLEFT
-        "se" => 17, // HTBOTTOMRIGHT
+        "w" => 10,
+        "e" => 11,
+        "n" => 12,
+        "nw" => 13,
+        "ne" => 14,
+        "s" => 15,
+        "sw" => 16,
+        "se" => 17,
         _ => return Err("Invalid resize direction".to_string()),
     };
 
-    let handle = window.window_handle().map_err(|e| e.to_string())?;
-    let hwnd_val: isize = match handle.as_raw() {
-        RawWindowHandle::Win32(h) => h.hwnd.get(),
-        _ => return Err("Not a Win32 window".to_string()),
-    };
-
+    let hwnd_val = extract_win32_wid(window)? as isize;
     window
         .run_on_main_thread(move || unsafe {
             let mut pt = Point { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             let lparam = ((pt.y as isize & 0xFFFF) << 16) | (pt.x as isize & 0xFFFF);
             ReleaseCapture();
-            // WM_NCLBUTTONDOWN = 0x00A1
             PostMessageW(hwnd_val as *mut c_void, 0x00A1, ht, lparam);
         })
         .map_err(|e| e.to_string())
@@ -119,8 +117,10 @@ async fn get_video_thumbnail(path: String, modified_ms: u64) -> Option<String> {
 }
 
 #[tauri::command]
-fn scan_library(custom_folders: Vec<String>) -> LibraryScanResult {
-    scan_local_videos(&custom_folders)
+async fn scan_library(custom_folders: Vec<String>) -> Result<LibraryScanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || scan_local_videos(&custom_folders))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -150,67 +150,109 @@ fn pick_folder() -> Option<String> {
 }
 
 #[tauri::command]
-fn mpv_play(
+async fn mpv_play(
     window: WebviewWindow,
     ctrl: State<'_, PlayerController>,
     target: String,
     start_sec: f64,
 ) -> Result<(), String> {
-    ctrl.play(&window, &target, start_sec)
+    let wid = extract_win32_wid(&window)?;
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.play_by_wid(wid, &target, start_sec))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_stop(window: WebviewWindow, ctrl: State<'_, PlayerController>) -> Result<(), String> {
-    ctrl.stop(&window)
+async fn mpv_stop(
+    window: WebviewWindow,
+    ctrl: State<'_, PlayerController>,
+) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    let restore_size = tauri::async_runtime::spawn_blocking(move || c.stop_playback())
+        .await
+        .map_err(|e| e.to_string())??;
+    if let Some((w, h)) = restore_size {
+        let _ = window.set_always_on_top(false);
+        let _ = window.set_size(LogicalSize::new(w, h));
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn mpv_toggle_pause(ctrl: State<'_, PlayerController>) -> Result<bool, String> {
-    ctrl.toggle_pause()
+async fn mpv_toggle_pause(ctrl: State<'_, PlayerController>) -> Result<bool, String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.toggle_pause())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_seek_absolute(ctrl: State<'_, PlayerController>, sec: f64) -> Result<(), String> {
-    ctrl.seek_absolute(sec)
+async fn mpv_seek_absolute(ctrl: State<'_, PlayerController>, sec: f64) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.seek_absolute(sec))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_seek_relative(ctrl: State<'_, PlayerController>, delta_sec: f64) -> Result<(), String> {
-    ctrl.seek_relative(delta_sec)
+async fn mpv_seek_relative(ctrl: State<'_, PlayerController>, delta_sec: f64) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.seek_relative(delta_sec))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_frame_step(ctrl: State<'_, PlayerController>, forward: bool) -> Result<(), String> {
-    ctrl.frame_step(forward)
+async fn mpv_frame_step(ctrl: State<'_, PlayerController>, forward: bool) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.frame_step(forward))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_set_volume(ctrl: State<'_, PlayerController>, volume: f64) -> Result<(), String> {
-    ctrl.set_volume(volume)
+async fn mpv_set_volume(ctrl: State<'_, PlayerController>, volume: f64) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_volume(volume))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_set_speed(ctrl: State<'_, PlayerController>, speed: f64) -> Result<(), String> {
-    ctrl.set_speed(speed)
+async fn mpv_set_speed(ctrl: State<'_, PlayerController>, speed: f64) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_speed(speed))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_set_audio_track(ctrl: State<'_, PlayerController>, aid: i64) -> Result<(), String> {
-    ctrl.set_audio_track(aid)
+async fn mpv_set_audio_track(ctrl: State<'_, PlayerController>, aid: i64) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_audio_track(aid))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_set_audio_downmix(ctrl: State<'_, PlayerController>, stereo: bool) -> Result<(), String> {
-    ctrl.set_audio_downmix(stereo)
+async fn mpv_set_audio_downmix(ctrl: State<'_, PlayerController>, stereo: bool) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_audio_downmix(stereo))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_set_ab_loop(ctrl: State<'_, PlayerController>, point: String) -> Result<(), String> {
-    ctrl.set_ab_loop(&point)
+async fn mpv_set_ab_loop(ctrl: State<'_, PlayerController>, point: String) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_ab_loop(&point))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_set_video_filters(
+async fn mpv_set_video_filters(
     ctrl: State<'_, PlayerController>,
     saturation: i32,
     contrast: i32,
@@ -219,32 +261,49 @@ fn mpv_set_video_filters(
     zoom_percent: i32,
     aspect_mode: String,
 ) -> Result<(), String> {
-    ctrl.set_video_filters(saturation, contrast, brightness, mirror, zoom_percent, &aspect_mode)
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        c.set_video_filters(saturation, contrast, brightness, mirror, zoom_percent, &aspect_mode)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_set_eq_bands(ctrl: State<'_, PlayerController>, bands: Vec<f32>) -> Result<(), String> {
-    ctrl.set_eq_bands(bands)
+async fn mpv_set_eq_bands(ctrl: State<'_, PlayerController>, bands: Vec<f32>) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_eq_bands(bands))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_set_subtitle_style(
+async fn mpv_set_subtitle_style(
     ctrl: State<'_, PlayerController>,
     visible: bool,
     scale: f64,
     color: String,
 ) -> Result<(), String> {
-    ctrl.set_subtitle_style(visible, scale, &color)
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_subtitle_style(visible, scale, &color))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_add_subtitle(ctrl: State<'_, PlayerController>, path: String) -> Result<(), String> {
-    ctrl.add_subtitle_file(&path)
+async fn mpv_add_subtitle(ctrl: State<'_, PlayerController>, path: String) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.add_subtitle_file(&path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mpv_screenshot(ctrl: State<'_, PlayerController>) -> Result<String, String> {
-    ctrl.take_screenshot()
+async fn mpv_screenshot(ctrl: State<'_, PlayerController>) -> Result<String, String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.take_screenshot())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -257,8 +316,11 @@ fn mpv_set_mini_player(
 }
 
 #[tauri::command]
-fn mpv_get_snapshot(ctrl: State<'_, PlayerController>) -> PlayerSnapshot {
-    ctrl.snapshot()
+async fn mpv_get_snapshot(ctrl: State<'_, PlayerController>) -> Result<PlayerSnapshot, String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.snapshot())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -338,6 +400,12 @@ pub fn run() {
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
                 apply_native_rounded_corners(&win);
+                if let Ok(wid) = extract_win32_wid(&win) {
+                    let ctrl = app.state::<PlayerController>().inner().clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _ = ctrl.prewarm(wid);
+                    });
+                }
             }
             Ok(())
         })

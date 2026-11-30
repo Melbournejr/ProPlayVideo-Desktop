@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowLeft,
@@ -160,11 +160,27 @@ export const App: React.FC = () => {
     Object.entries(cssVars).forEach(([k, v]) => root.style.setProperty(k, v));
   }, [cssVars]);
 
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  const findSavedPosSec = (positions: Record<string, { positionSec: number; durationSec: number }>, path: string): number => {
+    const direct = positions[path];
+    if (direct) return direct.positionSec ?? 0;
+    const lower = path.toLowerCase();
+    for (const [k, v] of Object.entries(positions)) {
+      if (k.toLowerCase() === lower) return v.positionSec ?? 0;
+    }
+    return 0;
+  };
+
   const openVideo = (vid: DesktopVideoItem, playlist: DesktopVideoItem[]) => {
+    const latest = stateRef.current;
     const idx = playlist.findIndex((v) => v.id === vid.id);
-    const saved = state.positions[vid.path]?.positionSec ?? 0;
-    const nextHistory = [vid.path, ...state.history.filter((p) => p !== vid.path)].slice(0, 100);
-    persistState({ ...state, history: nextHistory });
+    const saved = findSavedPosSec(latest.positions, vid.path);
+    const nextHistory = [vid.path, ...latest.history.filter((p) => p.toLowerCase() !== vid.path.toLowerCase())].slice(0, 100);
+    const nextState = { ...latest, history: nextHistory };
+    stateRef.current = nextState;
+    persistState(nextState);
     setPlayerSession({
       title: vid.displayName,
       target: vid.path,
@@ -176,7 +192,7 @@ export const App: React.FC = () => {
 
   const handleProgressSave = useCallback((targetPath: string, posSec: number, durSec: number) => {
     setState((prev) => {
-      const finalPos = durSec > 10 && posSec >= durSec - 4 ? 0 : posSec;
+      const finalPos = durSec > 10 && posSec >= durSec - 4 ? 0 : Math.max(0, posSec);
       const next: AppPersistedState = {
         ...prev,
         positions: {
@@ -188,6 +204,7 @@ export const App: React.FC = () => {
           }
         }
       };
+      stateRef.current = next;
       invoke("save_state", { state: next }).catch(() => {});
       return next;
     });

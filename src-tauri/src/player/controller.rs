@@ -1,8 +1,8 @@
+use crate::library::scanner::app_data_dir;
 use crate::player::mpv_ffi::MpvHandle;
 use directories::UserDirs;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{LogicalSize, WebviewWindow};
 
@@ -22,6 +22,7 @@ pub struct AudioTrackInfo {
 pub struct PlayerSnapshot {
     pub active: bool,
     pub is_playing: bool,
+    pub position_valid: bool,
     pub position_sec: f64,
     pub duration_sec: f64,
     pub volume: f64,
@@ -46,6 +47,38 @@ pub struct PlayerSnapshot {
     pub audio_downmix_stereo: bool,
 }
 
+impl Default for PlayerSnapshot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            is_playing: false,
+            position_valid: false,
+            position_sec: 0.0,
+            duration_sec: 0.0,
+            volume: 100.0,
+            speed: 1.0,
+            video_width: 0,
+            video_height: 0,
+            is_mini_player: false,
+            ab_loop_a: None,
+            ab_loop_b: None,
+            saturation: 0,
+            contrast: 0,
+            brightness: 0,
+            mirror: false,
+            zoom_percent: 100,
+            sub_visible: true,
+            sub_scale: 1.0,
+            sub_color: "#FFFFFF".to_string(),
+            eq_bands: vec![0.0; 5],
+            aspect_mode: "fit".to_string(),
+            eof_reached: false,
+            audio_tracks: Vec::new(),
+            audio_downmix_stereo: true,
+        }
+    }
+}
+
 struct MpvStateInner {
     mpv: Option<MpvHandle>,
     active: bool,
@@ -64,6 +97,9 @@ struct MpvStateInner {
     eq_bands: Vec<f32>,
     aspect_mode: String,
     audio_downmix_stereo: bool,
+    cached_audio_tracks: Vec<AudioTrackInfo>,
+    track_refresh_ticks: u32,
+    pending_resume_sec: Option<f64>,
 }
 
 impl Default for MpvStateInner {
@@ -86,18 +122,24 @@ impl Default for MpvStateInner {
             eq_bands: vec![0.0, 0.0, 0.0, 0.0, 0.0],
             aspect_mode: "fit".to_string(),
             audio_downmix_stereo: true,
+            cached_audio_tracks: Vec::new(),
+            track_refresh_ticks: 0,
+            pending_resume_sec: None,
         }
     }
 }
 
+#[derive(Clone)]
 pub struct PlayerController {
-    inner: Mutex<MpvStateInner>,
+    inner: Arc<Mutex<MpvStateInner>>,
+    last_snapshot: Arc<Mutex<PlayerSnapshot>>,
 }
 
 impl Default for PlayerController {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(MpvStateInner::default()),
+            inner: Arc::new(Mutex::new(MpvStateInner::default())),
+            last_snapshot: Arc::new(Mutex::new(PlayerSnapshot::default())),
         }
     }
 }
@@ -123,54 +165,79 @@ fn collect_audio_tracks(mpv: &MpvHandle) -> Vec<AudioTrackInfo> {
 }
 
 impl PlayerController {
-    fn ensure_mpv<'a>(inner: &'a mut MpvStateInner, window: &WebviewWindow) -> Result<&'a MpvHandle, String> {
+    fn ensure_mpv_by_wid(inner: &mut MpvStateInner, wid: i64) -> Result<&MpvHandle, String> {
         if inner.mpv.is_none() {
-            let handle = window.window_handle().map_err(|e| e.to_string())?;
-            let wid = match handle.as_raw() {
-                RawWindowHandle::Win32(h) => h.hwnd.get() as i64,
-                _ => return Err("Ch\u{1EC9} h\u{1ED7} tr\u{1EE3} c\u{1EED}a s\u{1ED5} Windows Win32".to_string()),
-            };
-            inner.mpv = Some(MpvHandle::new(wid)?);
+            let shader_dir = app_data_dir().join("shader_cache");
+            let _ = std::fs::create_dir_all(&shader_dir);
+            let shader_str = shader_dir.to_string_lossy().to_string();
+            inner.mpv = Some(MpvHandle::new(wid, Some(&shader_str))?);
         }
         Ok(inner.mpv.as_ref().unwrap())
     }
 
-    pub fn play(&self, window: &WebviewWindow, target: &str, start_sec: f64) -> Result<(), String> {
+    pub fn prewarm(&self, wid: i64) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let _ = Self::ensure_mpv_by_wid(&mut inner, wid)?;
+        Ok(())
+    }
+
+    pub fn play_by_wid(&self, wid: i64, target: &str, start_sec: f64) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
         let downmix = inner.audio_downmix_stereo;
+        let resume_val = if start_sec > 2.0 { Some(start_sec) } else { None };
         {
-            let mpv = Self::ensure_mpv(&mut inner, window)?;
+            let mpv = Self::ensure_mpv_by_wid(&mut inner, wid)?;
             let _ = mpv.set_string("aid", "auto");
             let _ = mpv.set_string("audio-channels", if downmix { "stereo" } else { "auto-safe" });
-            mpv.command(&["loadfile", target, "replace"])?;
-            let _ = mpv.set_flag("pause", false);
-            if start_sec > 2.0 {
-                let _ = mpv.set_double("start", start_sec);
-                let s = format!("{start_sec:.2}");
-                let _ = mpv.command(&["seek", &s, "absolute"]);
-            }
             let _ = mpv.set_string("ab-loop-a", "no");
             let _ = mpv.set_string("ab-loop-b", "no");
+            // Dat thuoc tinh `start` TRUOC `loadfile` de libmpv nhay thang toi dung giay xem do
+            if let Some(sec) = resume_val {
+                let _ = mpv.set_string("start", &format!("{sec:.2}"));
+            } else {
+                let _ = mpv.set_string("start", "none");
+            }
+            mpv.command(&["loadfile", target, "replace"])?;
+            let _ = mpv.set_flag("pause", false);
         }
         inner.active = true;
         inner.ab_loop_a = None;
         inner.ab_loop_b = None;
+        inner.cached_audio_tracks.clear();
+        inner.track_refresh_ticks = 0;
+        inner.pending_resume_sec = resume_val;
+
+        if let Ok(mut cached) = self.last_snapshot.lock() {
+            cached.active = true;
+            cached.position_valid = false;
+            cached.position_sec = resume_val.unwrap_or(0.0);
+            cached.eof_reached = false;
+        }
         Ok(())
     }
 
-    pub fn stop(&self, window: &WebviewWindow) -> Result<(), String> {
+    pub fn stop_playback(&self) -> Result<Option<(f64, f64)>, String> {
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
         if let Some(mpv) = &inner.mpv {
             let _ = mpv.command(&["stop"]);
+            let _ = mpv.set_string("start", "none");
         }
         inner.active = false;
-        if inner.is_mini_player {
+        inner.pending_resume_sec = None;
+        inner.cached_audio_tracks.clear();
+        let restore_size = if inner.is_mini_player {
             inner.is_mini_player = false;
-            let _ = window.set_always_on_top(false);
-            let (w, h) = inner.saved_normal_size;
-            let _ = window.set_size(LogicalSize::new(w, h));
+            Some(inner.saved_normal_size)
+        } else {
+            None
+        };
+        if let Ok(mut cached) = self.last_snapshot.lock() {
+            cached.active = false;
+            cached.is_playing = false;
+            cached.position_valid = false;
+            cached.is_mini_player = false;
         }
-        Ok(())
+        Ok(restore_size)
     }
 
     pub fn toggle_pause(&self) -> Result<bool, String> {
@@ -182,17 +249,26 @@ impl PlayerController {
     }
 
     pub fn seek_absolute(&self, sec: f64) -> Result<(), String> {
-        let inner = self.inner.lock().map_err(|e| e.to_string())?;
-        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
-        let s = format!("{:.2}", sec.max(0.0));
-        mpv.command(&["seek", &s, "absolute"])
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let clamped = sec.max(0.0);
+        {
+            let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+            let s = format!("{clamped:.2}");
+            mpv.command(&["seek", &s, "absolute"])?;
+        }
+        inner.pending_resume_sec = None;
+        Ok(())
     }
 
     pub fn seek_relative(&self, delta_sec: f64) -> Result<(), String> {
-        let inner = self.inner.lock().map_err(|e| e.to_string())?;
-        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
-        let s = format!("{:.2}", delta_sec);
-        mpv.command(&["seek", &s, "relative"])
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        {
+            let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+            let s = format!("{delta_sec:.2}");
+            mpv.command(&["seek", &s, "relative"])?;
+        }
+        inner.pending_resume_sec = None;
+        Ok(())
     }
 
     pub fn frame_step(&self, forward: bool) -> Result<(), String> {
@@ -214,9 +290,14 @@ impl PlayerController {
     }
 
     pub fn set_audio_track(&self, aid: i64) -> Result<(), String> {
-        let inner = self.inner.lock().map_err(|e| e.to_string())?;
-        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
-        mpv.set_string("aid", &aid.to_string())
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let tracks = {
+            let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+            mpv.set_string("aid", &aid.to_string())?;
+            collect_audio_tracks(mpv)
+        };
+        inner.cached_audio_tracks = tracks;
+        Ok(())
     }
 
     pub fn set_audio_downmix(&self, stereo: bool) -> Result<(), String> {
@@ -424,62 +505,79 @@ impl PlayerController {
     }
 
     pub fn snapshot(&self) -> PlayerSnapshot {
-        let inner = self.inner.lock().unwrap();
-        if let Some(mpv) = &inner.mpv {
-            let paused = mpv.get_flag("pause").unwrap_or(true);
-            PlayerSnapshot {
-                active: inner.active,
-                is_playing: inner.active && !paused,
-                position_sec: mpv.get_double("time-pos").unwrap_or(0.0),
-                duration_sec: mpv.get_double("duration").unwrap_or(0.0),
-                volume: mpv.get_double("volume").unwrap_or(100.0),
-                speed: mpv.get_double("speed").unwrap_or(1.0),
-                video_width: mpv.get_i64("dwidth").unwrap_or(0),
-                video_height: mpv.get_i64("dheight").unwrap_or(0),
-                is_mini_player: inner.is_mini_player,
-                ab_loop_a: inner.ab_loop_a,
-                ab_loop_b: inner.ab_loop_b,
-                saturation: inner.saturation,
-                contrast: inner.contrast,
-                brightness: inner.brightness,
-                mirror: inner.mirror,
-                zoom_percent: inner.zoom_percent,
-                sub_visible: inner.sub_visible,
-                sub_scale: inner.sub_scale,
-                sub_color: inner.sub_color.clone(),
-                eq_bands: inner.eq_bands.clone(),
-                aspect_mode: inner.aspect_mode.clone(),
-                eof_reached: mpv.get_flag("eof-reached").unwrap_or(false),
-                audio_tracks: collect_audio_tracks(mpv),
-                audio_downmix_stereo: inner.audio_downmix_stereo,
-            }
-        } else {
-            PlayerSnapshot {
-                active: false,
-                is_playing: false,
-                position_sec: 0.0,
-                duration_sec: 0.0,
-                volume: 100.0,
-                speed: 1.0,
-                video_width: 0,
-                video_height: 0,
-                is_mini_player: false,
-                ab_loop_a: None,
-                ab_loop_b: None,
-                saturation: 0,
-                contrast: 0,
-                brightness: 0,
-                mirror: false,
-                zoom_percent: 100,
-                sub_visible: true,
-                sub_scale: 1.0,
-                sub_color: "#FFFFFF".to_string(),
-                eq_bands: vec![0.0; 5],
-                aspect_mode: "fit".to_string(),
-                eof_reached: false,
-                audio_tracks: Vec::new(),
-                audio_downmix_stereo: inner.audio_downmix_stereo,
-            }
+        // Dung try_lock de khong bao gio tre giao dien khi loadfile dang chay o luong nen
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return self.last_snapshot.lock().unwrap().clone();
+        };
+
+        let need_tracks = inner.active
+            && (inner.cached_audio_tracks.is_empty() || inner.track_refresh_ticks % 12 == 0);
+        inner.track_refresh_ticks = inner.track_refresh_ticks.wrapping_add(1);
+
+        let (has_mpv, paused, pos_opt, dur, vol, spd, vw, vh, eof, new_tracks) =
+            if let Some(mpv) = &inner.mpv {
+                let tracks = if need_tracks {
+                    Some(collect_audio_tracks(mpv))
+                } else {
+                    None
+                };
+                (
+                    true,
+                    mpv.get_flag("pause").unwrap_or(true),
+                    mpv.get_double("time-pos"),
+                    mpv.get_double("duration").unwrap_or(0.0),
+                    mpv.get_double("volume").unwrap_or(100.0),
+                    mpv.get_double("speed").unwrap_or(1.0),
+                    mpv.get_i64("dwidth").unwrap_or(0),
+                    mpv.get_i64("dheight").unwrap_or(0),
+                    mpv.get_flag("eof-reached").unwrap_or(false),
+                    tracks,
+                )
+            } else {
+                (false, true, None, 0.0, 100.0, 1.0, 0, 0, false, None)
+            };
+
+        if let Some(t) = new_tracks {
+            inner.cached_audio_tracks = t;
         }
+
+        let pos_valid = has_mpv && inner.active && pos_opt.is_some() && dur > 1.0;
+        if pos_valid {
+            inner.pending_resume_sec = None;
+        }
+        let position_sec = pos_opt.unwrap_or_else(|| inner.pending_resume_sec.unwrap_or(0.0));
+
+        let snap = PlayerSnapshot {
+            active: inner.active,
+            is_playing: has_mpv && inner.active && !paused,
+            position_valid: pos_valid,
+            position_sec,
+            duration_sec: dur,
+            volume: vol,
+            speed: spd,
+            video_width: vw,
+            video_height: vh,
+            is_mini_player: inner.is_mini_player,
+            ab_loop_a: inner.ab_loop_a,
+            ab_loop_b: inner.ab_loop_b,
+            saturation: inner.saturation,
+            contrast: inner.contrast,
+            brightness: inner.brightness,
+            mirror: inner.mirror,
+            zoom_percent: inner.zoom_percent,
+            sub_visible: inner.sub_visible,
+            sub_scale: inner.sub_scale,
+            sub_color: inner.sub_color.clone(),
+            eq_bands: inner.eq_bands.clone(),
+            aspect_mode: inner.aspect_mode.clone(),
+            eof_reached: eof,
+            audio_tracks: inner.cached_audio_tracks.clone(),
+            audio_downmix_stereo: inner.audio_downmix_stereo,
+        };
+
+        if let Ok(mut cached) = self.last_snapshot.lock() {
+            *cached = snap.clone();
+        }
+        snap
     }
 }

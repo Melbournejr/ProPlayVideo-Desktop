@@ -63,6 +63,7 @@ export interface AudioTrackInfo {
 export interface PlayerSnapshot {
   active: boolean;
   isPlaying: boolean;
+  positionValid: boolean;
   positionSec: number;
   durationSec: number;
   volume: number;
