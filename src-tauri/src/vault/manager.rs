@@ -256,10 +256,10 @@ impl VaultManager {
             .filter(|s| !s.is_empty());
         if let Some(ref dp) = dpin_opt {
             if dp.len() < 4 {
-                return Err("M\u{00E3} PIN gi\u1EA3 (Decoy) ph\u{1EA3}i c\u{00F3} \u{00ED}t nh\u{1EA5}t 4 k\u{00FD} t\u{1EF1}".to_string());
+                return Err("M\u{00E3} PIN gi\u{1EA3} (Decoy) ph\u{1EA3}i c\u{00F3} \u{00ED}t nh\u{1EA5}t 4 k\u{00FD} t\u{1EF1}".to_string());
             }
             if dp == rpin {
-                return Err("M\u{00E3} PIN gi\u1EA3 kh\u{00F4}ng \u{0111}\u{01B0}\u{1EE3}c tr\u{00F9}ng v\u{1EDB}i PIN th\u{1EAD}t".to_string());
+                return Err("M\u{00E3} PIN gi\u{1EA3} kh\u{00F4}ng \u{0111}\u{01B0}\u{1EE3}c tr\u{00F9}ng v\u{1EDB}i PIN th\u{1EAD}t".to_string());
             }
         }
 
@@ -367,7 +367,7 @@ impl VaultManager {
         // Khong cho phep trung voi Decoy PIN dang dung
         if let (Some(dsalt), Some(ddek_enc)) = (&meta.decoy_salt_hex, &meta.decoy_dek_enc) {
             if try_unwrap_dek(np, dsalt, ddek_enc).is_some() {
-                return Err("M\u{00E3} PIN m\u{1EDB}i kh\u{00F4}ng \u{0111}\u{01B0}\u{1EE3}c tr\u{00F9}ng PIN gi\u1EA3 (Decoy)".to_string());
+                return Err("M\u{00E3} PIN m\u{1EDB}i kh\u{00F4}ng \u{0111}\u{01B0}\u{1EE3}c tr\u{00F9}ng PIN gi\u{1EA3} (Decoy)".to_string());
             }
         }
         let new_salt = random_bytes::<16>();
@@ -383,7 +383,7 @@ impl VaultManager {
         {
             let sess = self.session.lock().unwrap();
             if sess.mode != VaultMode::Real {
-                return Err("Ch\u{1EC9} h\u{1ED7} tr\u{1EE3} c\u{1EA5}u h\u00ECnh trong Kho ch\u00EDnh".to_string());
+                return Err("Ch\u{1EC9} h\u{1ED7} tr\u{1EE3} c\u{1EA5}u h\u{00EC}nh trong Kho ch\u{00ED}nh".to_string());
             }
         }
         let clean = new_decoy_pin
@@ -392,10 +392,10 @@ impl VaultManager {
 
         if let Some(dp) = clean {
             if dp.len() < 4 {
-                return Err("M\u{00E3} PIN gi\u1EA3 ph\u{1EA3}i c\u{00F3} \u{00ED}t nh\u{1EA5}t 4 k\u{00FD} t\u{1EF1}".to_string());
+                return Err("M\u{00E3} PIN gi\u{1EA3} ph\u{1EA3}i c\u{00F3} \u{00ED}t nh\u{1EA5}t 4 k\u{00FD} t\u{1EF1}".to_string());
             }
             if try_unwrap_dek(&dp, &meta.real_salt_hex, &meta.real_dek_enc).is_some() {
-                return Err("M\u{00E3} PIN gi\u1EA3 kh\u{00F4}ng \u{0111}\u{01B0}\u{1EE3}c tr\u{00F9}ng v\u{1EDB}i PIN th\u{1EAD}t".to_string());
+                return Err("M\u{00E3} PIN gi\u{1EA3} kh\u{00F4}ng \u{0111}\u{01B0}\u{1EE3}c tr\u{00F9}ng v\u{1EDB}i PIN th\u{1EAD}t".to_string());
             }
             let dsalt = random_bytes::<16>();
             let dkek = derive_kek(&dp, &dsalt)?;
@@ -491,7 +491,7 @@ impl VaultManager {
         {
             let mut p = self.progress.lock().unwrap();
             if p.active {
-                return Err("\u{0110}ang x\u{1EED} l\u{00FD} m\u{00E3} h\u{00F3}a/gi\u1EA3}i m\u{00E3} t\u{1EC7}p kh\u{00E1}c...".to_string());
+                return Err("\u{0110}ang x\u{1EED} l\u{00FD} m\u{00E3} h\u{00F3}a/gi\u{1EA3}i m\u{00E3} t\u{1EC7}p kh\u{00E1}c...".to_string());
             }
             *p = VaultOpProgress {
                 active: true,
@@ -642,7 +642,7 @@ impl VaultManager {
                 done_count: 0,
                 total_count: 1,
                 percent: 0.0,
-                message: format!("\u{0110}ang gi\u1EA3}i m\u{00E3} xu\u{1EA5}t: {}", item.name),
+                message: format!("\u{0110}ang gi\u{1EA3}i m\u{00E3} xu\u{1EA5}t: {}", item.name),
                 error: None,
             };
         }
@@ -678,14 +678,14 @@ impl VaultManager {
                     p.done_count = 1;
                     p.percent = 100.0;
                     p.error = None;
-                    p.message = format!("\u{0110}\u{00E3} gi\u1EA3}i m\u{00E3} ra: {}", dst.to_string_lossy());
+                    p.message = format!("\u{0110}\u{00E3} gi\u{1EA3}i m\u{00E3} ra: {}", dst.to_string_lossy());
                 }
                 Err(err) => {
                     let _ = std::fs::remove_file(&dst);
                     let mut p = mgr.progress.lock().unwrap();
                     p.active = false;
                     p.error = Some(err.clone());
-                    p.message = format!("L\u{1ED7}i gi\u1EA3}i m\u{00E3}: {err}");
+                    p.message = format!("L\u{1ED7}i gi\u{1EA3}i m\u{00E3}: {err}");
                 }
             }
         });
