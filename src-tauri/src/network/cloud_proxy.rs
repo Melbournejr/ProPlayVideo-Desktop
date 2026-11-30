@@ -1,0 +1,532 @@
+use crate::library::scanner::{load_persisted_state, save_persisted_state, CloudAccount};
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, State as AxumState};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub struct PendingOAuthSession {
+    pub state: String,
+    pub code_verifier: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub account_name: String,
+    pub redirect_uri: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthPollResult {
+    pub status: String, // idle | pending | success | error
+    pub message: String,
+    pub account: Option<CloudAccount>,
+}
+
+#[derive(Clone)]
+pub struct CloudManager {
+    pub port: Arc<AtomicU16>,
+    pub accounts: Arc<Mutex<Vec<CloudAccount>>>,
+    pub pending_oauth: Arc<Mutex<Option<PendingOAuthSession>>>,
+    pub oauth_poll: Arc<Mutex<OAuthPollResult>>,
+}
+
+impl Default for CloudManager {
+    fn default() -> Self {
+        Self {
+            port: Arc::new(AtomicU16::new(0)),
+            accounts: Arc::new(Mutex::new(Vec::new())),
+            pending_oauth: Arc::new(Mutex::new(None)),
+            oauth_poll: Arc::new(Mutex::new(OAuthPollResult {
+                status: "idle".to_string(),
+                message: String::new(),
+                account: None,
+            })),
+        }
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.as_bytes() {
+        let ch = *b as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl CloudManager {
+    pub fn get_port(&self) -> u16 {
+        self.port.load(Ordering::Relaxed)
+    }
+
+    pub fn sync_accounts(&self, list: Vec<CloudAccount>) {
+        if let Ok(mut guard) = self.accounts.lock() {
+            *guard = list;
+        }
+    }
+
+    pub fn get_account(&self, id: &str) -> Option<CloudAccount> {
+        self.accounts
+            .lock()
+            .ok()
+            .and_then(|g| g.iter().find(|a| a.id == id).cloned())
+    }
+
+    pub fn update_account_tokens(&self, account_id: &str, access_token: String, expiry_ms: u64) {
+        if let Ok(mut guard) = self.accounts.lock() {
+            if let Some(acc) = guard.iter_mut().find(|a| a.id == account_id) {
+                acc.access_token = access_token.clone();
+                acc.token_expiry_ms = expiry_ms;
+            }
+        }
+        let mut persisted = load_persisted_state();
+        if let Some(acc) = persisted.cloud_accounts.iter_mut().find(|a| a.id == account_id) {
+            acc.access_token = access_token;
+            acc.token_expiry_ms = expiry_ms;
+            let _ = save_persisted_state(&persisted);
+        }
+    }
+
+    pub fn poll_oauth(&self) -> OAuthPollResult {
+        let mut guard = self.oauth_poll.lock().unwrap();
+        let res = guard.clone();
+        if res.status == "success" || res.status == "error" {
+            *guard = OAuthPollResult {
+                status: "idle".to_string(),
+                message: String::new(),
+                account: None,
+            };
+        }
+        res
+    }
+
+    pub async fn start_proxy_server(&self) {
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:18765").await {
+            Ok(l) => l,
+            Err(_) => match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+                Ok(l) => l,
+                Err(_) => return,
+            },
+        };
+        if let Ok(addr) = listener.local_addr() {
+            self.port.store(addr.port(), Ordering::Relaxed);
+        }
+
+        let app = Router::new()
+            .route("/oauth2/callback", get(handle_oauth_callback))
+            .route("/cloud/gdrive-public/:file_id", get(handle_gdrive_public))
+            .route("/cloud/gdrive/:account_id/:file_id", get(handle_gdrive_private))
+            .route("/cloud/webdav/:account_id", get(handle_webdav_stream))
+            .with_state(self.clone());
+
+        let _ = axum::serve(listener, app).await;
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenExchangeResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
+pub async fn refresh_gdrive_token(mgr: &CloudManager, acc: &CloudAccount) -> Result<String, String> {
+    if acc.refresh_token.is_empty() || acc.client_id.is_empty() {
+        return Err("Thi\u{1EBF}u refresh_token ho\u{1EB7}c client_id \u{0111}\u{1EC3} l\u{00E0}m m\u{1EDB}i phi\u{00EA}n Google Drive".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut form: Vec<(&str, &str)> = vec![
+        ("client_id", &acc.client_id),
+        ("refresh_token", &acc.refresh_token),
+        ("grant_type", "refresh_token"),
+    ];
+    if !acc.client_secret.trim().is_empty() {
+        form.push(("client_secret", acc.client_secret.trim()));
+    }
+
+    let resp = client
+        .post("https://oauth2.googleapis.com/token")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(format!("L\u{1ED7}i l\u{00E0}m m\u{1EDB}i token Google Drive: {txt}"));
+    }
+
+    let tok: TokenExchangeResponse = resp.json().await.map_err(|e| e.to_string())?;
+    let expiry_ms = now_ms() + tok.expires_in.unwrap_or(3500) * 1000;
+    mgr.update_account_tokens(&acc.id, tok.access_token.clone(), expiry_ms);
+    Ok(tok.access_token)
+}
+
+#[derive(Deserialize)]
+struct OAuthCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+async fn handle_oauth_callback(
+    AxumState(mgr): AxumState<CloudManager>,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> Html<String> {
+    if let Some(err) = q.error {
+        if let Ok(mut p) = mgr.oauth_poll.lock() {
+            *p = OAuthPollResult {
+                status: "error".to_string(),
+                message: format!("Google OAuth2 t\u{1EEB} ch\u{1ED1}i: {err}"),
+                account: None,
+            };
+        }
+        return Html("<html><body style='background:#0b101b;color:#f8fafc;font-family:sans-serif;padding:40px;text-align:center'><h2>Dang nhap bi huy</h2><p>Ban co the dong tab nay va quay lai Video Player Pro.</p></body></html>".to_string());
+    }
+
+    let pending = { mgr.pending_oauth.lock().unwrap().take() };
+    let Some(sess) = pending else {
+        return Html("<html><body style='background:#0b101b;color:#f8fafc;font-family:sans-serif;padding:40px;text-align:center'><h2>Phien OAuth2 da het han</h2></body></html>".to_string());
+    };
+
+    if q.state.as_deref() != Some(sess.state.as_str()) {
+        if let Ok(mut p) = mgr.oauth_poll.lock() {
+            *p = OAuthPollResult {
+                status: "error".to_string(),
+                message: "Sai m\u{00E3} state OAuth2".to_string(),
+                account: None,
+            };
+        }
+        return Html("<html><body style='background:#0b101b;color:#f87171;font-family:sans-serif;padding:40px;text-align:center'><h2>Loi xac thuc state OAuth2</h2></body></html>".to_string());
+    }
+
+    let Some(code) = q.code else {
+        return Html("<html><body style='background:#0b101b;color:#f87171;font-family:sans-serif;padding:40px;text-align:center'><h2>Khong nhan duoc ma code</h2></body></html>".to_string());
+    };
+
+    let client = match reqwest::Client::builder().timeout(Duration::from_secs(20)).build() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Ok(mut p) = mgr.oauth_poll.lock() {
+                *p = OAuthPollResult {
+                    status: "error".to_string(),
+                    message: e.to_string(),
+                    account: None,
+                };
+            }
+            return Html("<html><body>Error</body></html>".to_string());
+        }
+    };
+
+    let mut form: Vec<(&str, &str)> = vec![
+        ("code", &code),
+        ("client_id", &sess.client_id),
+        ("redirect_uri", &sess.redirect_uri),
+        ("grant_type", "authorization_code"),
+        ("code_verifier", &sess.code_verifier),
+    ];
+    if !sess.client_secret.trim().is_empty() {
+        form.push(("client_secret", sess.client_secret.trim()));
+    }
+
+    let resp = client
+        .post("https://oauth2.googleapis.com/token")
+        .form(&form)
+        .send()
+        .await;
+
+    match resp {
+        Ok(r) if r.status().is_success() => match r.json::<TokenExchangeResponse>().await {
+            Ok(tok) => {
+                let expiry_ms = now_ms() + tok.expires_in.unwrap_or(3500) * 1000;
+                let acc = CloudAccount {
+                    id: format!("gdrive_{}", now_ms()),
+                    provider: "gdrive".to_string(),
+                    name: if sess.account_name.trim().is_empty() {
+                        "Google Drive".to_string()
+                    } else {
+                        sess.account_name
+                    },
+                    url: String::new(),
+                    username: String::new(),
+                    password: String::new(),
+                    client_id: sess.client_id,
+                    client_secret: sess.client_secret,
+                    access_token: tok.access_token,
+                    refresh_token: tok.refresh_token.unwrap_or_default(),
+                    token_expiry_ms: expiry_ms,
+                };
+                if let Ok(mut list) = mgr.accounts.lock() {
+                    list.push(acc.clone());
+                }
+                if let Ok(mut p) = mgr.oauth_poll.lock() {
+                    *p = OAuthPollResult {
+                        status: "success".to_string(),
+                        message: "\u{0110}\u{0103}ng nh\u{1EAD}p Google Drive th\u{00E0}nh c\u{00F4}ng!".to_string(),
+                        account: Some(acc),
+                    };
+                }
+                Html("<html><body style='background:#0b101b;color:#34d399;font-family:Segoe UI,sans-serif;padding:48px;text-align:center'><h2>Ket noi Google Drive thanh cong!</h2><p style='color:#cbd5e1'>Ban co the dong tab trinh duyet nay va quay lai ung dung Video Player Pro.</p></body></html>".to_string())
+            }
+            Err(e) => {
+                if let Ok(mut p) = mgr.oauth_poll.lock() {
+                    *p = OAuthPollResult {
+                        status: "error".to_string(),
+                        message: format!("L\u{1ED7}i \u{0111}\u{1ECD}c token: {e}"),
+                        account: None,
+                    };
+                }
+                Html(format!("<html><body>Loi doc token: {e}</body></html>"))
+            }
+        },
+        Ok(r) => {
+            let txt = r.text().await.unwrap_or_default();
+            if let Ok(mut p) = mgr.oauth_poll.lock() {
+                *p = OAuthPollResult {
+                    status: "error".to_string(),
+                    message: format!("\u{0110}\u{1ED5}i token th\u{1EA5}t b\u{1EA1}i: {txt}"),
+                    account: None,
+                };
+            }
+            Html("<html><body style='background:#0b101b;color:#f87171;font-family:sans-serif;padding:40px;text-align:center'><h2>Doi token OAuth2 that bai</h2><p>Kiem tra lai Client ID / Client Secret trong Google Cloud Console.</p></body></html>".to_string())
+        }
+        Err(e) => {
+            if let Ok(mut p) = mgr.oauth_poll.lock() {
+                *p = OAuthPollResult {
+                    status: "error".to_string(),
+                    message: e.to_string(),
+                    account: None,
+                };
+            }
+            Html(format!("<html><body>Loi mang: {e}</body></html>"))
+        }
+    }
+}
+
+fn proxy_reqwest_response(resp: reqwest::Response) -> Response {
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+    let mut builder = Response::builder().status(status);
+    for name in [
+        "content-type",
+        "content-length",
+        "content-range",
+        "accept-ranges",
+        "content-disposition",
+    ] {
+        if let Some(val) = resp.headers().get(name).and_then(|v| v.to_str().ok()) {
+            builder = builder.header(name, val);
+        }
+    }
+    if resp.headers().get("accept-ranges").is_none() {
+        builder = builder.header("accept-ranges", "bytes");
+    }
+    let body = Body::from_stream(resp.bytes_stream());
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn extract_html_input_value(html: &str, name: &str) -> Option<String> {
+    let needle = format!("name=\"{name}\"");
+    let pos = html.find(&needle)?;
+    let slice = &html[pos..html.len().min(pos + 240)];
+    let v_pos = slice.find("value=\"")?;
+    let rest = &slice[v_pos + 7..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+async fn handle_gdrive_public(
+    AxumPath(file_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let client = match reqwest::Client::builder()
+        .cookie_store(true)
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .connect_timeout(Duration::from_secs(20))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    let range_val = headers
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let url1 = format!(
+        "https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+    );
+    let mut req1 = client.get(&url1);
+    if let Some(ref r) = range_val {
+        req1 = req1.header("Range", r);
+    }
+
+    let Ok(resp1) = req1.send().await else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+
+    let is_html = resp1
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_lowercase().contains("text/html"))
+        .unwrap_or(false);
+
+    if !is_html {
+        return proxy_reqwest_response(resp1);
+    }
+
+    let html = resp1.text().await.unwrap_or_default();
+    let confirm = extract_html_input_value(&html, "confirm").unwrap_or_else(|| "t".to_string());
+    let uuid = extract_html_input_value(&html, "uuid");
+    let mut url2 = format!(
+        "https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm={confirm}"
+    );
+    if let Some(u) = uuid {
+        url2.push_str(&format!("&uuid={u}"));
+    }
+
+    let mut req2 = client.get(&url2);
+    if let Some(ref r) = range_val {
+        req2 = req2.header("Range", r);
+    }
+    match req2.send().await {
+        Ok(resp2) => proxy_reqwest_response(resp2),
+        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+    }
+}
+
+async fn handle_gdrive_private(
+    AxumState(mgr): AxumState<CloudManager>,
+    AxumPath((account_id, file_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(acc) = mgr.get_account(&account_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    let mut token = acc.access_token.clone();
+    if (token.is_empty() || (acc.token_expiry_ms > 0 && now_ms() + 60_000 >= acc.token_expiry_ms))
+        && !acc.refresh_token.is_empty()
+    {
+        if let Ok(fresh) = refresh_gdrive_token(&mgr, &acc).await {
+            token = fresh;
+        }
+    }
+
+    let range_val = headers
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let media_url = format!("https://www.googleapis.com/drive/v3/files/{file_id}?alt=media");
+
+    let mut req = client.get(&media_url).bearer_auth(&token);
+    if let Some(ref r) = range_val {
+        req = req.header("Range", r);
+    }
+
+    let Ok(resp) = req.send().await else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+
+    if resp.status().as_u16() == 401 && !acc.refresh_token.is_empty() {
+        if let Ok(fresh) = refresh_gdrive_token(&mgr, &acc).await {
+            let mut retry = client.get(&media_url).bearer_auth(&fresh);
+            if let Some(ref r) = range_val {
+                retry = retry.header("Range", r);
+            }
+            if let Ok(resp2) = retry.send().await {
+                return proxy_reqwest_response(resp2);
+            }
+        }
+    }
+
+    proxy_reqwest_response(resp)
+}
+
+#[derive(Deserialize)]
+struct WebDavStreamQuery {
+    url: String,
+}
+
+async fn handle_webdav_stream(
+    AxumState(mgr): AxumState<CloudManager>,
+    AxumPath(account_id): AxumPath<String>,
+    Query(q): Query<WebDavStreamQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(acc) = mgr.get_account(&account_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    let mut req = client.get(&q.url);
+    if !acc.username.is_empty() {
+        req = req.basic_auth(&acc.username, Some(&acc.password));
+    }
+    if let Some(r) = headers.get("range").and_then(|v| v.to_str().ok()) {
+        req = req.header("Range", r);
+    }
+    match req.send().await {
+        Ok(resp) => proxy_reqwest_response(resp),
+        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+    }
+}

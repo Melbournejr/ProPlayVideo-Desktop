@@ -1,6 +1,6 @@
 [package]
 name = "proplay-video-desktop"
-version = "1.0.3"
+version = "1.0.4"
 description = "Video Player Pro Desktop (Rust + Tauri v2 + libmpv D3D11)"
 authors = ["Melbournejr"]
 edition = "2021"
@@ -23,10 +23,12 @@ directories = "5"
 raw-window-handle = "0.6"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "cookies"] }
 sha2 = "0.10"
 futures-util = "0.3"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "net", "fs", "io-util", "sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
+axum = "0.7"
 aes = "0.8"
 cbc = "0.1"
 cipher = { version = "0.4", features = ["block-padding"] }

@@ -170,6 +170,32 @@ pub struct DownloadedStreamRecord {
     pub downloaded_at_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAccount {
+    pub id: String,
+    pub provider: String, // gdrive | webdav | smb
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub token_expiry_ms: u64,
+}
+
+fn default_lan_port() -> u16 { 8080 }
+
 fn default_theme_engine() -> String { "liquid_glass".to_string() }
 fn default_sub_variant() -> String { "cinema_netflix".to_string() }
 fn default_glass_accent() -> String { "apple_ice".to_string() }
@@ -216,6 +242,10 @@ pub struct AppPersistedState {
     pub m3u_sources: Vec<M3uSource>,
     #[serde(default)]
     pub downloaded_streams: HashMap<String, DownloadedStreamRecord>,
+    #[serde(default)]
+    pub cloud_accounts: Vec<CloudAccount>,
+    #[serde(default = "default_lan_port")]
+    pub lan_server_port: u16,
 }
 
 impl AppPersistedState {
@@ -239,6 +269,8 @@ impl AppPersistedState {
             stream_history_limit: default_stream_limit(),
             m3u_sources: Vec::new(),
             downloaded_streams: HashMap::new(),
+            cloud_accounts: Vec::new(),
+            lan_server_port: default_lan_port(),
         }
     }
 }
@@ -269,6 +301,7 @@ pub fn load_persisted_state() -> AppPersistedState {
             if parsed.global_prefs.sub_color.is_empty() {
                 parsed.global_prefs.sub_color = default_sub_color();
             }
+            if parsed.lan_server_port == 0 { parsed.lan_server_port = default_lan_port(); }
             if parsed.global_prefs.aspect_mode.is_empty() {
                 parsed.global_prefs.aspect_mode = default_aspect_mode();
             }

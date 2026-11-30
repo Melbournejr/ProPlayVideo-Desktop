@@ -1199,6 +1199,136 @@ export const App: React.FC = () => {
               )}
             </div>
 
+            {/* Thẻ Local LAN Server (Chia sẻ kho phim PC sang Android & Trình duyệt Wi-Fi) */}
+            <div className="media-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 10, cursor: "default" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <Wifi size={18} color={lanStatus.running ? "#10B981" : "var(--accent)"} />
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: 14 }}>{"Local LAN Server (Chia s\u1EBB Wi-Fi v\u1EDBi Android)"}</div>
+                    <div style={{ fontSize: 11.5, color: lanStatus.running ? "#10B981" : "var(--text-secondary)" }}>
+                      {lanStatus.running
+                        ? `\u0110ang ch\u1EA1y t\u1EA1i ${lanStatus.webUrl} (${lanStatus.videoCount} video)`
+                        : "\u0110ang t\u1EAFt \u2022 B\u1EADt \u0111\u1EC3 xem phim t\u1EEB PC tr\u00EAn \u0111i\u1EC7n tho\u1EA1i c\u00F9ng m\u1EA1ng LAN"}
+                    </div>
+                  </div>
+                </div>
+                {lanStatus.running && <span className="badge-success">{"ONLINE"}</span>}
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 12.5 }}>{"C\u1ED5ng (Port):"}</span>
+                <input
+                  className="glass-input mono"
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  disabled={lanStatus.running}
+                  value={state.lanServerPort}
+                  onChange={(e) => persistState({ ...state, lanServerPort: Math.max(1024, Math.min(65535, Number(e.target.value) || 8080)) })}
+                  style={{ width: 96, height: 34 }}
+                />
+
+                {lanStatus.running ? (
+                  <>
+                    <button
+                      className="pill-btn danger"
+                      disabled={lanBusy}
+                      onClick={async () => {
+                        setLanBusy(true);
+                        try {
+                          const st = await invoke<LanServerStatus>("lan_stop_server");
+                          setLanStatus(st);
+                          showToast("\u0110\u00E3 d\u1EEBng Local LAN Server");
+                        } finally {
+                          setLanBusy(false);
+                        }
+                      }}
+                    >
+                      {"D\u1EEBng Server"}
+                    </button>
+                    <button
+                      className="pill-btn"
+                      disabled={lanBusy}
+                      onClick={async () => {
+                        setLanBusy(true);
+                        try {
+                          const st = await invoke<LanServerStatus>("lan_refresh_library", { customFolders: state.customFolders });
+                          setLanStatus(st);
+                          showToast(`\u0110\u00E3 c\u1EADp nh\u1EADt ${st.videoCount} video l\u00EAn LAN Server`);
+                        } finally {
+                          setLanBusy(false);
+                        }
+                      }}
+                    >
+                      <RefreshCw size={13} />
+                      <span>{"L\u00E0m m\u1EDBi danh s\u00E1ch"}</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    className="pill-btn active"
+                    disabled={lanBusy}
+                    onClick={async () => {
+                      setLanBusy(true);
+                      try {
+                        const st = await invoke<LanServerStatus>("lan_start_server", {
+                          port: state.lanServerPort,
+                          customFolders: state.customFolders
+                        });
+                        setLanStatus(st);
+                        showToast(`\u0110\u00E3 b\u1EADt LAN Server: ${st.webUrl}`);
+                      } catch (e) {
+                        showToast(`L\u1ED7i LAN Server: ${String(e)}`);
+                      } finally {
+                        setLanBusy(false);
+                      }
+                    }}
+                  >
+                    <Server size={14} />
+                    <span>{lanBusy ? "\u0110ang kh\u1EDF\u0069 ch\u1EA1y..." : "B\u1EADt LAN Server"}</span>
+                  </button>
+                )}
+              </div>
+
+              {lanStatus.running && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 6, borderTop: "1px solid var(--card-border)" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span className="mono" style={{ fontSize: 12, color: "var(--accent)", wordBreak: "break-all" }}>
+                      {`Web UI: ${lanStatus.webUrl}`}
+                    </span>
+                    <button
+                      className="pill-btn"
+                      style={{ height: 28, fontSize: 11.5 }}
+                      onClick={() => {
+                        navigator.clipboard?.writeText(lanStatus.webUrl);
+                        showToast("\u0110\u00E3 ch\u00E9p \u0111\u1ECBa ch\u1EC9 Web LAN");
+                      }}
+                    >
+                      <Copy size={12} />
+                      <span>{"Copy Web"}</span>
+                    </button>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span className="mono" style={{ fontSize: 12, color: "var(--text-secondary)", wordBreak: "break-all" }}>
+                      {`Playlist Android M3U: ${lanStatus.m3uUrl}`}
+                    </span>
+                    <button
+                      className="pill-btn active"
+                      style={{ height: 28, fontSize: 11.5 }}
+                      onClick={() => {
+                        navigator.clipboard?.writeText(lanStatus.m3uUrl);
+                        showToast("\u0110\u00E3 ch\u00E9p link M3U cho \u0111i\u1EC7n tho\u1EA1i Android");
+                      }}
+                    >
+                      <Copy size={12} />
+                      <span>{"Copy M3U"}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
             {/* OTA Updater Card */}
             <div className="media-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 10, cursor: "default" }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>

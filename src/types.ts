@@ -105,6 +105,8 @@ export interface AppPersistedState {
   streamHistoryLimit: number;
   m3uSources: M3uSource[];
   downloadedStreams: Record<string, DownloadedStreamRecord>;
+  cloudAccounts: CloudAccount[];
+  lanServerPort: number;
 }
 
 export interface AudioTrackInfo {
@@ -210,4 +212,50 @@ export interface OtaDownloadStatus {
   speedText: string;
   message: string;
   error: string | null;
+}
+export type CloudProvider = "gdrive" | "webdav" | "smb";
+
+export interface CloudAccount {
+  id: string;
+  provider: CloudProvider;
+  name: string;
+  url: string;
+  username: string;
+  password: string;
+  clientId: string;
+  clientSecret: string;
+  accessToken: string;
+  refreshToken: string;
+  tokenExpiryMs: number;
+}
+
+export interface CloudEntry {
+  id: string;
+  name: string;
+  isDir: boolean;
+  size: number;
+  path: string;
+  playUrl: string;
+  extension: string;
+}
+
+export interface CloudResolvedLink {
+  fileId: string;
+  streamUrl: string;
+  title: string;
+}
+
+export interface OAuthPollResult {
+  status: "idle" | "pending" | "success" | "error";
+  message: string;
+  account: CloudAccount | null;
+}
+
+export interface LanServerStatus {
+  running: boolean;
+  port: number;
+  lanIp: string;
+  webUrl: string;
+  m3uUrl: string;
+  videoCount: number;
 }

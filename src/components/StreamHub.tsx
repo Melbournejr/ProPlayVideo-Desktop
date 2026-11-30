@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   CheckCircle2,
+  Cloud,
   Download,
   Edit3,
   ExternalLink,
@@ -26,6 +27,7 @@ import {
   StreamEntry
 } from "../types";
 import { formatSec } from "./SeekBar";
+import { CloudHub } from "./CloudHub";
 
 interface StreamHubProps {
   state: AppPersistedState;
@@ -38,7 +40,7 @@ interface StreamHubProps {
   onRefreshDownloads: () => void;
 }
 
-type StreamSubTab = "history" | "iptv" | "downloads";
+type StreamSubTab = "history" | "iptv" | "cloud" | "downloads";
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 MB";
@@ -301,6 +303,10 @@ export const StreamHub: React.FC<StreamHubProps> = ({
           <button className={`segmented-item ${subTab === "iptv" ? "active" : ""}`} onClick={() => setSubTab("iptv")}>
             <Tv size={13} />
             <span>{`IPTV M3U (${state.m3uSources.length})`}</span>
+          </button>
+          <button className={`segmented-item ${subTab === "cloud" ? "active" : ""}`} onClick={() => setSubTab("cloud")}>
+            <Cloud size={13} />
+            <span>{`Kho M\u1EA1ng (${state.cloudAccounts.length})`}</span>
           </button>
           <button className={`segmented-item ${subTab === "downloads" ? "active" : ""}`} onClick={() => setSubTab("downloads")}>
             <Download size={13} />
@@ -651,6 +657,25 @@ export const StreamHub: React.FC<StreamHubProps> = ({
             </>
           )}
         </div>
+      )}
+
+      {/* ===================== SUB-TAB 3: KHO MẠNG (CLOUD / SMB) ===================== */}
+      {subTab === "cloud" && (
+        <CloudHub
+          state={state}
+          isPro={isPro}
+          onPersistState={onPersistState}
+          onPlayTarget={(target, title) => {
+            if (/^https?:\/\//i.test(target)) {
+              onPlayStream(target, title, "Cloud");
+            } else {
+              onPlayLocalPath(target, title);
+            }
+          }}
+          onDownloadUrl={(u, t) => {
+            triggerDownloadWithCheck(u, t);
+          }}
+        />
       )}
 
       {/* ===================== SUB-TAB 3: DOWNLOADS ===================== */}

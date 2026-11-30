@@ -1,4 +1,5 @@
 mod library;
+mod network;
 mod player;
 mod stream;
 mod updater;
@@ -8,9 +9,15 @@ use library::file_ops::{
     path_exists, rename_video_file, reveal_in_explorer, FileDetails,
 };
 use library::scanner::{
-    load_persisted_state, save_persisted_state, scan_local_videos, AppPersistedState,
+    load_persisted_state, save_persisted_state, scan_local_videos, AppPersistedState, CloudAccount,
     LibraryScanResult,
 };
+use network::cloud_ops::{
+    browse_cloud_account, connect_smb_share, resolve_gdrive_public, start_gdrive_oauth, CloudEntry,
+    CloudResolvedLink,
+};
+use network::cloud_proxy::{CloudManager, OAuthPollResult};
+use network::lan_server::{LanServerManager, LanServerStatus};
 use player::controller::{PlaybackInitOptions, PlayerController, PlayerSnapshot};
 use stream::downloader::{
     check_duplicate_stream, DuplicateCheckResult, StreamDownloadManager, StreamDownloadTask,
@@ -47,7 +54,7 @@ fn apply_native_rounded_corners(window: &WebviewWindow) {
 
     if let Ok(wid) = extract_win32_wid(window) {
         let hwnd = wid as *mut c_void;
-        let pref: u32 = 2; // DWMWCP_ROUND
+        let pref: u32 = 2;
         unsafe {
             DwmSetWindowAttribute(hwnd, 33, &pref as *const u32 as *const c_void, 4);
         }
@@ -235,7 +242,10 @@ async fn stream_parse_m3u_file(path: String) -> Result<Vec<IptvChannel>, String>
 }
 
 #[tauri::command]
-async fn stream_export_json(default_name: String, json_content: String) -> Result<Option<String>, String> {
+async fn stream_export_json(
+    default_name: String,
+    json_content: String,
+) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || export_json_dialog(&default_name, &json_content))
         .await
         .map_err(|e| e.to_string())?
@@ -283,6 +293,88 @@ fn stream_clear_downloads(mgr: State<'_, StreamDownloadManager>) {
     mgr.clear_finished();
 }
 
+// --- Cloud Hub Commands (GDrive / WebDAV / SMB) ---
+#[tauri::command]
+fn cloud_sync_accounts(mgr: State<'_, CloudManager>, accounts: Vec<CloudAccount>) {
+    mgr.sync_accounts(accounts);
+}
+
+#[tauri::command]
+fn cloud_get_proxy_port(mgr: State<'_, CloudManager>) -> u16 {
+    mgr.get_port()
+}
+
+#[tauri::command]
+fn cloud_resolve_gdrive_public(
+    mgr: State<'_, CloudManager>,
+    url_or_id: String,
+) -> Result<CloudResolvedLink, String> {
+    resolve_gdrive_public(mgr.get_port(), &url_or_id)
+}
+
+#[tauri::command]
+fn cloud_gdrive_start_oauth(
+    mgr: State<'_, CloudManager>,
+    account_name: String,
+    client_id: String,
+    client_secret: String,
+) -> Result<String, String> {
+    start_gdrive_oauth(&mgr, account_name, client_id, client_secret)
+}
+
+#[tauri::command]
+fn cloud_gdrive_poll_oauth(mgr: State<'_, CloudManager>) -> OAuthPollResult {
+    mgr.poll_oauth()
+}
+
+#[tauri::command]
+async fn cloud_browse(
+    mgr: State<'_, CloudManager>,
+    account_id: String,
+    folder_path: String,
+) -> Result<Vec<CloudEntry>, String> {
+    browse_cloud_account(&mgr, &account_id, &folder_path).await
+}
+
+#[tauri::command]
+async fn cloud_smb_connect(
+    unc_path: String,
+    username: String,
+    password: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || connect_smb_share(&unc_path, &username, &password))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+// --- Local LAN Server Commands ---
+#[tauri::command]
+async fn lan_start_server(
+    lan: State<'_, LanServerManager>,
+    port: u16,
+    custom_folders: Vec<String>,
+) -> Result<LanServerStatus, String> {
+    lan.start(port, custom_folders).await
+}
+
+#[tauri::command]
+fn lan_stop_server(lan: State<'_, LanServerManager>) -> LanServerStatus {
+    lan.stop()
+}
+
+#[tauri::command]
+fn lan_get_status(lan: State<'_, LanServerManager>) -> LanServerStatus {
+    lan.status()
+}
+
+#[tauri::command]
+async fn lan_refresh_library(
+    lan: State<'_, LanServerManager>,
+    custom_folders: Vec<String>,
+) -> Result<LanServerStatus, String> {
+    lan.refresh_videos(custom_folders).await
+}
+
 // --- Player Commands ---
 #[tauri::command]
 async fn mpv_play(
@@ -300,10 +392,7 @@ async fn mpv_play(
 }
 
 #[tauri::command]
-async fn mpv_stop(
-    window: WebviewWindow,
-    ctrl: State<'_, PlayerController>,
-) -> Result<(), String> {
+async fn mpv_stop(window: WebviewWindow, ctrl: State<'_, PlayerController>) -> Result<(), String> {
     let c = ctrl.inner().clone();
     let restore_size = tauri::async_runtime::spawn_blocking(move || c.stop_playback())
         .await
@@ -532,11 +621,22 @@ fn ota_cleanup_old(ota: State<'_, OtaManager>) -> u64 {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let cloud_mgr = CloudManager::default();
+    let initial_state = load_persisted_state();
+    cloud_mgr.sync_accounts(initial_state.cloud_accounts);
+
     tauri::Builder::default()
         .manage(PlayerController::default())
         .manage(OtaManager::default())
         .manage(StreamDownloadManager::default())
-        .setup(|app| {
+        .manage(cloud_mgr.clone())
+        .manage(LanServerManager::default())
+        .setup(move |app| {
+            let cm = cloud_mgr.clone();
+            tauri::async_runtime::spawn(async move {
+                cm.start_proxy_server().await;
+            });
+
             if let Some(win) = app.get_webview_window("main") {
                 apply_native_rounded_corners(&win);
                 if let Ok(wid) = extract_win32_wid(&win) {
@@ -575,6 +675,17 @@ pub fn run() {
             stream_cancel_download,
             stream_list_downloads,
             stream_clear_downloads,
+            cloud_sync_accounts,
+            cloud_get_proxy_port,
+            cloud_resolve_gdrive_public,
+            cloud_gdrive_start_oauth,
+            cloud_gdrive_poll_oauth,
+            cloud_browse,
+            cloud_smb_connect,
+            lan_start_server,
+            lan_stop_server,
+            lan_get_status,
+            lan_refresh_library,
             mpv_play,
             mpv_stop,
             mpv_toggle_pause,
