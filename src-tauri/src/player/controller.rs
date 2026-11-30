@@ -183,11 +183,14 @@ impl PlayerController {
                 inner.ab_loop_a = Some(now);
             }
             "b" => {
-                if inner.ab_loop_a.is_none() {
+                let need_a = inner.ab_loop_a.is_none();
+                if need_a {
                     let _ = mpv.set_double("ab-loop-a", 0.0);
-                    inner.ab_loop_a = Some(0.0);
                 }
                 mpv.set_double("ab-loop-b", now)?;
+                if need_a {
+                    inner.ab_loop_a = Some(0.0);
+                }
                 inner.ab_loop_b = Some(now);
             }
             _ => {
