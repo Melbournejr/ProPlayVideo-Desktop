@@ -2,6 +2,7 @@ export type ThemeEngineId = "liquid_glass" | "cinema_showcase" | "pro_monitor" |
 export type FolderViewMode = "grid" | "compact" | "list";
 export type FolderSortMode = "name_asc" | "newest" | "most_videos" | "largest";
 export type VideoViewMode = "grid" | "list";
+export type CloudProvider = "gdrive" | "webdav" | "smb";
 
 export interface DesktopVideoItem {
   id: string;
@@ -88,6 +89,27 @@ export interface DownloadedStreamRecord {
   downloadedAtMs: number;
 }
 
+export interface CloudAccount {
+  id: string;
+  provider: CloudProvider;
+  name: string;
+  url: string;
+  username: string;
+  password: string;
+  clientId: string;
+  clientSecret: string;
+  accessToken: string;
+  refreshToken: string;
+  tokenExpiryMs: number;
+}
+
+export interface VideoBookmark {
+  id: string;
+  timeSec: number;
+  label: string;
+  createdAtMs: number;
+}
+
 export interface AppPersistedState {
   themeEngine: ThemeEngineId;
   subVariant: string;
@@ -151,6 +173,19 @@ export interface PlayerSnapshot {
   audioDownmixStereo: boolean;
 }
 
+export interface VideoNerdStats {
+  videoCodec: string;
+  audioCodec: string;
+  width: number;
+  height: number;
+  fps: number;
+  videoBitrateKbps: number;
+  audioBitrateKbps: number;
+  hwdecCurrent: string;
+  audioChannels: string;
+  droppedFrames: number;
+}
+
 export interface FileDetails {
   path: string;
   fileName: string;
@@ -198,42 +233,6 @@ export interface DuplicateCheckResult {
   suggestedName: string;
 }
 
-export interface OtaCheckResult {
-  currentVersion: string;
-  latestVersion: string;
-  hasUpdate: boolean;
-  msiUrl: string;
-  msiName: string;
-  msiSize: number;
-  expectedSha256: string;
-  releaseNotes: string;
-}
-
-export interface OtaDownloadStatus {
-  downloading: boolean;
-  percent: number;
-  downloadedBytes: number;
-  totalBytes: number;
-  speedText: string;
-  message: string;
-  error: string | null;
-}
-export type CloudProvider = "gdrive" | "webdav" | "smb";
-
-export interface CloudAccount {
-  id: string;
-  provider: CloudProvider;
-  name: string;
-  url: string;
-  username: string;
-  password: string;
-  clientId: string;
-  clientSecret: string;
-  accessToken: string;
-  refreshToken: string;
-  tokenExpiryMs: number;
-}
-
 export interface CloudEntry {
   id: string;
   name: string;
@@ -264,22 +263,24 @@ export interface LanServerStatus {
   m3uUrl: string;
   videoCount: number;
 }
-export interface VideoBookmark {
-  id: string;
-  timeSec: number;
-  label: string;
-  createdAtMs: number;
+
+export interface OtaCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  msiUrl: string;
+  msiName: string;
+  msiSize: number;
+  expectedSha256: string;
+  releaseNotes: string;
 }
 
-export interface VideoNerdStats {
-  videoCodec: string;
-  audioCodec: string;
-  width: number;
-  height: number;
-  fps: number;
-  videoBitrateKbps: number;
-  audioBitrateKbps: number;
-  hwdecCurrent: string;
-  audioChannels: string;
-  droppedFrames: number;
+export interface OtaDownloadStatus {
+  downloading: boolean;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedText: string;
+  message: string;
+  error: string | null;
 }
