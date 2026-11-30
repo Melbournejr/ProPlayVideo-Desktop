@@ -89,7 +89,8 @@ export function resolveThemeCssVars(engine: ThemeEngineId, subVariantId: string,
         "--radius-btn": "999px",
         "--glass-bg": "rgba(255, 255, 255, 0.82)",
         "--glass-rim": "rgba(15, 23, 42, 0.14)",
-        "--thumb-bg": "#CBD5E1"
+        "--thumb-bg": "#CBD5E1",
+        "--window-border": "rgba(15, 23, 42, 0.16)"
       };
     }
     return {
@@ -105,7 +106,8 @@ export function resolveThemeCssVars(engine: ThemeEngineId, subVariantId: string,
       "--radius-btn": "999px",
       "--glass-bg": "rgba(22, 30, 46, 0.72)",
       "--glass-rim": "rgba(255, 255, 255, 0.28)",
-      "--thumb-bg": "#0F172A"
+      "--thumb-bg": "#0F172A",
+      "--window-border": "rgba(255, 255, 255, 0.16)"
     };
   }
 
@@ -128,6 +130,7 @@ export function resolveThemeCssVars(engine: ThemeEngineId, subVariantId: string,
     "--radius-btn": isPro ? "6px" : "999px",
     "--glass-bg": isAmoled ? "rgba(0,0,0,0.92)" : isPro ? "rgba(28,31,38,0.94)" : "rgba(20,15,25,0.78)",
     "--glass-rim": isPro ? `${sub.primary}99` : "rgba(255,255,255,0.24)",
-    "--thumb-bg": "#0B0F17"
+    "--thumb-bg": "#0B0F17",
+    "--window-border": isPro ? `${sub.primary}66` : "rgba(255, 255, 255, 0.16)"
   };
 }

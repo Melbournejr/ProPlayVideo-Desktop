@@ -62,10 +62,10 @@ html, body, #root {
 
 /* Custom TitleBar */
 .titlebar {
-  height: 52px;
-  margin: 10px 16px 6px;
-  padding: 0 14px;
-  border-radius: 22px;
+  height: 48px;
+  margin: 8px 12px 4px;
+  padding: 0 12px;
+  border-radius: 14px;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -539,3 +539,27 @@ html, body, #root {
   background: color-mix(in srgb, var(--accent) 24%, transparent);
   color: var(--accent);
 }
+/* Smooth rounded desktop window border (windowed mode only) */
+.app-shell.windowed-frame {
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--window-border, rgba(255,255,255,0.16));
+}
+
+.app-shell.windowed-frame.theme-pro_monitor {
+  border-radius: 8px;
+}
+
+/* 8-direction invisible window resize handles */
+.resize-handle {
+  position: fixed;
+  z-index: 9999;
+}
+.rh-n  { top: 0; left: 10px; right: 10px; height: 6px; cursor: ns-resize; }
+.rh-s  { bottom: 0; left: 10px; right: 10px; height: 6px; cursor: ns-resize; }
+.rh-w  { left: 0; top: 10px; bottom: 10px; width: 6px; cursor: ew-resize; }
+.rh-e  { right: 0; top: 10px; bottom: 10px; width: 6px; cursor: ew-resize; }
+.rh-nw { top: 0; left: 0; width: 12px; height: 12px; cursor: nwse-resize; }
+.rh-ne { top: 0; right: 0; width: 12px; height: 12px; cursor: nesw-resize; }
+.rh-sw { bottom: 0; left: 0; width: 12px; height: 12px; cursor: nesw-resize; }
+.rh-se { bottom: 0; right: 0; width: 12px; height: 12px; cursor: nwse-resize; }

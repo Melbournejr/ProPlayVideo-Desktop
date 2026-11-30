@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowLeft,
   Clock,
+  CloudDownload,
   Columns2,
   Film,
   Folder,
@@ -28,6 +29,8 @@ import {
   FolderSortMode,
   FolderViewMode,
   LibraryScanResult,
+  OtaCheckResult,
+  OtaDownloadStatus,
   ThemeEngineId
 } from "./types";
 import {
@@ -39,6 +42,7 @@ import {
 import { PlayerView } from "./components/PlayerView";
 import { formatSec } from "./components/SeekBar";
 import { VideoThumb } from "./components/VideoThumb";
+import { ResizeHandles } from "./components/ResizeHandles";
 
 type MainTab = "library" | "stream" | "settings";
 type LibraryFilter = "folders" | "watch_later" | "history";
@@ -58,6 +62,7 @@ export const App: React.FC = () => {
     folderViewMode: "grid",
     folderSort: "name_asc",
     videoViewMode: "grid",
+    otaRepo: "Melbournejr/ProPlayVideo-Desktop",
     customFolders: [],
     positions: {},
     watchLater: [],
@@ -72,6 +77,13 @@ export const App: React.FC = () => {
 
   const [streamUrlInput, setStreamUrlInput] = useState("");
   const [streamTitleInput, setStreamTitleInput] = useState("");
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [otaChecking, setOtaChecking] = useState(false);
+  const [otaResult, setOtaResult] = useState<OtaCheckResult | null>(null);
+  const [otaStatusText, setOtaStatusText] = useState("");
+  const [otaDlStatus, setOtaDlStatus] = useState<OtaDownloadStatus | null>(null);
+  const [otaMirror, setOtaMirror] = useState(0);
+  const [showOtaAdvanced, setShowOtaAdvanced] = useState(false);
 
   const [playerSession, setPlayerSession] = useState<{
     title: string;
@@ -103,13 +115,39 @@ export const App: React.FC = () => {
           ...loaded,
           folderViewMode: loaded.folderViewMode || "grid",
           folderSort: loaded.folderSort || "name_asc",
-          videoViewMode: loaded.videoViewMode || "grid"
+          videoViewMode: loaded.videoViewMode || "grid",
+          otaRepo: loaded.otaRepo || "Melbournejr/ProPlayVideo-Desktop"
         };
         setState(merged);
         refreshLibrary(merged.customFolders);
       })
       .catch(() => refreshLibrary([]));
   }, [refreshLibrary]);
+
+  // Sync maximized/fullscreen state to toggle rounded corners & resize handles
+  useEffect(() => {
+    const syncMax = () => {
+      invoke<boolean>("win_is_maximized").then(setIsMaximized).catch(() => {});
+    };
+    syncMax();
+    window.addEventListener("resize", syncMax);
+    return () => window.removeEventListener("resize", syncMax);
+  }, []);
+
+  // Poll OTA download progress while active
+  useEffect(() => {
+    if (!otaDlStatus?.downloading) return;
+    const id = window.setInterval(async () => {
+      try {
+        const st = await invoke<OtaDownloadStatus>("ota_get_status");
+        setOtaDlStatus(st);
+        if (st.message) setOtaStatusText(st.message);
+      } catch {
+        // ignore
+      }
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [otaDlStatus?.downloading]);
 
   const cssVars = useMemo(
     () => resolveThemeCssVars(state.themeEngine, state.subVariant, state.glassAccent, state.lightMode),
@@ -211,7 +249,8 @@ export const App: React.FC = () => {
 
   if (playerSession) {
     return (
-      <div className={`app-shell theme-${state.themeEngine} player-transparent`} style={cssVars as React.CSSProperties}>
+      <div className={`app-shell theme-${state.themeEngine} player-transparent ${isMaximized ? "" : "windowed-frame"}`} style={cssVars as React.CSSProperties}>
+        <ResizeHandles disabled={isMaximized} />
         <PlayerView
           title={playerSession.title}
           target={playerSession.target}
@@ -240,7 +279,8 @@ export const App: React.FC = () => {
       : "Video Player Pro";
 
   return (
-    <div className={`app-shell theme-${state.themeEngine}`} style={cssVars as React.CSSProperties}>
+    <div className={`app-shell theme-${state.themeEngine} ${isMaximized ? "" : "windowed-frame"}`} style={cssVars as React.CSSProperties}>
+      <ResizeHandles disabled={isMaximized} />
       {/* Custom 1-Line TitleBar */}
       <div className="titlebar optical-glass" data-tauri-drag-region>
         {activeTab === "library" && selectedFolderPath && (
@@ -306,7 +346,7 @@ export const App: React.FC = () => {
             </>
           )}
           <button className="icon-btn" onClick={() => invoke("win_minimize")}><Minus size={15} /></button>
-          <button className="icon-btn" onClick={() => invoke("win_toggle_maximize")}><Maximize2 size={14} /></button>
+          <button className="icon-btn" onClick={() => invoke<boolean>("win_toggle_maximize").then(setIsMaximized).catch(() => {})}><Maximize2 size={14} /></button>
           <button className="icon-btn danger" onClick={() => invoke("win_close")}><X size={15} /></button>
         </div>
       </div>
@@ -837,6 +877,143 @@ export const App: React.FC = () => {
                     </button>
                   </div>
                 ))
+              )}
+            </div>
+
+            {/* Thẻ Cập nhật phần mềm tự động (OTA) */}
+            <div className="media-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 10, cursor: "default" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <CloudDownload size={18} color="var(--accent)" />
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: 14 }}>{"C\u1EADp nh\u1EADt ph\u1EA7n m\u1EC1m (OTA)"}</div>
+                    <div style={{ fontSize: 11.5, color: otaResult?.hasUpdate ? "var(--accent)" : "var(--text-secondary)" }}>
+                      {otaStatusText || `Hi\u1EC7n t\u1EA1i: v${appVersion}`}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  className="pill-btn"
+                  style={{ height: 28, fontSize: 11.5 }}
+                  onClick={() => setShowOtaAdvanced(!showOtaAdvanced)}
+                >
+                  {showOtaAdvanced ? "\u1EA8n" : "N\u00E2ng cao"}
+                </button>
+              </div>
+
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  className="pill-btn active"
+                  style={{ flex: 1, justifyContent: "center", height: 36 }}
+                  disabled={otaChecking || otaDlStatus?.downloading}
+                  onClick={async () => {
+                    setOtaChecking(true);
+                    setOtaStatusText("\u0110ang ki\u1EC3m tra b\u1EA3n m\u1EDBi t\u1EEB GitHub...");
+                    try {
+                      const res = await invoke<OtaCheckResult>("ota_check_update", { repo: state.otaRepo });
+                      setOtaResult(res);
+                      if (res.hasUpdate) {
+                        setOtaStatusText(`C\u00F3 b\u1EA3n m\u1EDBi: v${res.latestVersion} (${formatBytes(res.msiSize)})`);
+                      } else {
+                        setOtaStatusText(`\u0110ang d\u00F9ng b\u1EA3n m\u1EDBi nh\u1EA5t (v${res.currentVersion})`);
+                      }
+                    } catch (e) {
+                      setOtaStatusText(`L\u1ED7i: ${String(e)}`);
+                    } finally {
+                      setOtaChecking(false);
+                    }
+                  }}
+                >
+                  {otaChecking ? "\u0110ang ki\u1EC3m tra..." : "Ki\u1EC3m tra c\u1EADp nh\u1EADt"}
+                </button>
+
+                {otaResult?.hasUpdate && (
+                  <button
+                    className="pill-btn active"
+                    style={{ flex: 1, justifyContent: "center", height: 36 }}
+                    disabled={otaDlStatus?.downloading}
+                    onClick={async () => {
+                      setOtaDlStatus({
+                        downloading: true,
+                        percent: 0,
+                        downloadedBytes: 0,
+                        totalBytes: otaResult.msiSize,
+                        speedText: "",
+                        message: "\u0110ang b\u1EAFt \u0111\u1EA7u t\u1EA3i...",
+                        error: null
+                      });
+                      try {
+                        await invoke("ota_download_and_install", {
+                          msiUrl: otaResult.msiUrl,
+                          msiName: otaResult.msiName,
+                          expectedSha256: otaResult.expectedSha256,
+                          mirrorIndex: otaMirror
+                        });
+                      } catch (e) {
+                        setOtaDlStatus(null);
+                        setOtaStatusText(`L\u1ED7i: ${String(e)}`);
+                      }
+                    }}
+                  >
+                    {otaDlStatus?.downloading
+                      ? `\u0110ang t\u1EA3i ${otaDlStatus.percent >= 0 ? `${otaDlStatus.percent}%` : ""}`
+                      : `T\u1EA3i & C\u00E0i v${otaResult.latestVersion}`}
+                  </button>
+                )}
+              </div>
+
+              {otaDlStatus?.downloading && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <div style={{ width: "100%", height: 5, background: "rgba(148,163,184,0.22)", borderRadius: 99, overflow: "hidden" }}>
+                    <div
+                      style={{
+                        width: `${Math.max(4, otaDlStatus.percent)}%`,
+                        height: "100%",
+                        background: "var(--accent)",
+                        transition: "width 0.2s ease"
+                      }}
+                    />
+                  </div>
+                  <div className="mono" style={{ fontSize: 11, color: "var(--accent)", display: "flex", justifyContent: "space-between" }}>
+                    <span>{otaDlStatus.message}</span>
+                    <span>{otaDlStatus.speedText}</span>
+                  </div>
+                </div>
+              )}
+
+              {showOtaAdvanced && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 6, borderTop: "1px solid var(--card-border)" }}>
+                  <input
+                    className="glass-input"
+                    value={state.otaRepo}
+                    onChange={(e) => persistState({ ...state, otaRepo: e.target.value })}
+                    placeholder="owner/repo (vd: Melbournejr/ProPlayVideo-Desktop)"
+                  />
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      {["GitHub", "CDN 1", "CDN 2"].map((lbl, idx) => (
+                        <button
+                          key={lbl}
+                          className={`pill-btn ${otaMirror === idx ? "active" : ""}`}
+                          style={{ height: 28, fontSize: 11.5 }}
+                          onClick={() => setOtaMirror(idx)}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      className="pill-btn"
+                      style={{ height: 28, fontSize: 11.5 }}
+                      onClick={async () => {
+                        const freed = await invoke<number>("ota_cleanup_old").catch(() => 0);
+                        setOtaStatusText(`\u0110\u00E3 d\u1ECDn ${formatBytes(freed)} g\u00F3i c\u00E0i MSI c\u0169`);
+                      }}
+                    >
+                      {"D\u1ECDn g\u00F3i MSI c\u0169"}
+                    </button>
+                  </div>
+                </div>
               )}
             </div>
 

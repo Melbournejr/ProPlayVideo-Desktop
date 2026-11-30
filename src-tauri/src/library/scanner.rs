@@ -55,6 +55,7 @@ fn default_sub_variant() -> String { "cinema_netflix".to_string() }
 fn default_glass_accent() -> String { "apple_ice".to_string() }
 fn default_view_mode() -> String { "grid".to_string() }
 fn default_folder_sort() -> String { "name_asc".to_string() }
+fn default_ota_repo() -> String { "Melbournejr/ProPlayVideo-Desktop".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +74,8 @@ pub struct AppPersistedState {
     pub folder_sort: String,
     #[serde(default = "default_view_mode")]
     pub video_view_mode: String,
+    #[serde(default = "default_ota_repo")]
+    pub ota_repo: String,
     #[serde(default)]
     pub custom_folders: Vec<String>,
     #[serde(default)]
@@ -93,6 +96,7 @@ impl AppPersistedState {
             folder_view_mode: default_view_mode(),
             folder_sort: default_folder_sort(),
             video_view_mode: default_view_mode(),
+            ota_repo: default_ota_repo(),
             custom_folders: Vec::new(),
             positions: HashMap::new(),
             watch_later: Vec::new(),
@@ -120,6 +124,7 @@ pub fn load_persisted_state() -> AppPersistedState {
             if parsed.folder_view_mode.is_empty() { parsed.folder_view_mode = default_view_mode(); }
             if parsed.folder_sort.is_empty() { parsed.folder_sort = default_folder_sort(); }
             if parsed.video_view_mode.is_empty() { parsed.video_view_mode = default_view_mode(); }
+            if parsed.ota_repo.is_empty() { parsed.ota_repo = default_ota_repo(); }
             return parsed;
         }
     }

@@ -44,6 +44,7 @@ export interface AppPersistedState {
   folderViewMode: FolderViewMode;
   folderSort: FolderSortMode;
   videoViewMode: VideoViewMode;
+  otaRepo: string;
   customFolders: string[];
   positions: Record<string, WatchProgressEntry>;
   watchLater: string[];
@@ -73,4 +74,24 @@ export interface PlayerSnapshot {
   eqBands: number[];
   aspectMode: string;
   eofReached: boolean;
+}
+export interface OtaCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  msiUrl: string;
+  msiName: string;
+  msiSize: number;
+  expectedSha256: string;
+  releaseNotes: string;
+}
+
+export interface OtaDownloadStatus {
+  downloading: boolean;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedText: string;
+  message: string;
+  error: string | null;
 }

@@ -1,12 +1,44 @@
 mod library;
 mod player;
+mod updater;
 
 use library::scanner::{
     load_persisted_state, save_persisted_state, scan_local_videos, AppPersistedState,
     LibraryScanResult,
 };
 use player::controller::{PlayerController, PlayerSnapshot};
-use tauri::{State, WebviewWindow};
+use tauri::{AppHandle, Manager, ResizeDirection, State, WebviewWindow};
+use updater::ota::{OtaCheckResult, OtaDownloadStatus, OtaManager};
+
+#[cfg(target_os = "windows")]
+fn apply_native_rounded_corners(window: &WebviewWindow) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::c_void;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    if let Ok(handle) = window.window_handle() {
+        if let RawWindowHandle::Win32(h) = handle.as_raw() {
+            let hwnd = h.hwnd.get() as *mut c_void;
+            // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
+            let pref: u32 = 2;
+            unsafe {
+                DwmSetWindowAttribute(hwnd, 33, &pref as *const u32 as *const c_void, 4);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_native_rounded_corners(_window: &WebviewWindow) {}
 
 #[tauri::command]
 fn get_app_version() -> String {
@@ -172,11 +204,14 @@ fn win_minimize(window: WebviewWindow) {
 }
 
 #[tauri::command]
-fn win_toggle_maximize(window: WebviewWindow) {
-    if window.is_maximized().unwrap_or(false) {
+fn win_toggle_maximize(window: WebviewWindow) -> bool {
+    let is_max = window.is_maximized().unwrap_or(false);
+    if is_max {
         let _ = window.unmaximize();
+        false
     } else {
         let _ = window.maximize();
+        true
     }
 }
 
@@ -188,20 +223,78 @@ fn win_toggle_fullscreen(window: WebviewWindow) -> bool {
 }
 
 #[tauri::command]
+fn win_is_maximized(window: WebviewWindow) -> bool {
+    window.is_maximized().unwrap_or(false) || window.is_fullscreen().unwrap_or(false)
+}
+
+#[tauri::command]
+fn win_start_resize(window: WebviewWindow, direction: String) -> Result<(), String> {
+    let dir = match direction.as_str() {
+        "n" => ResizeDirection::North,
+        "s" => ResizeDirection::South,
+        "e" => ResizeDirection::East,
+        "w" => ResizeDirection::West,
+        "ne" => ResizeDirection::NorthEast,
+        "nw" => ResizeDirection::NorthWest,
+        "se" => ResizeDirection::SouthEast,
+        "sw" => ResizeDirection::SouthWest,
+        _ => return Err("Invalid resize direction".to_string()),
+    };
+    window.start_resize_dragging(dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn win_close(window: WebviewWindow) {
     let _ = window.close();
+}
+
+#[tauri::command]
+async fn ota_check_update(
+    ota: State<'_, OtaManager>,
+    repo: String,
+) -> Result<OtaCheckResult, String> {
+    ota.check_update(&repo).await
+}
+
+#[tauri::command]
+fn ota_download_and_install(
+    app: AppHandle,
+    ota: State<'_, OtaManager>,
+    msi_url: String,
+    msi_name: String,
+    expected_sha256: String,
+    mirror_index: u8,
+) -> Result<(), String> {
+    ota.start_download_and_install(app, msi_url, msi_name, expected_sha256, mirror_index)
+}
+
+#[tauri::command]
+fn ota_get_status(ota: State<'_, OtaManager>) -> OtaDownloadStatus {
+    ota.get_status()
+}
+
+#[tauri::command]
+fn ota_cleanup_old(ota: State<'_, OtaManager>) -> u64 {
+    ota.cleanup_old_installers()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(PlayerController::default())
+        .manage(OtaManager::default())
+        .setup(|app| {
+            if let Some(win) = app.get_webview_window("main") {
+                apply_native_rounded_corners(&win);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_app_version,
             load_state,
             save_state,
-            scan_library,
             get_video_thumbnail,
+            scan_library,
             pick_video_file,
             pick_subtitle_file,
             pick_folder,
@@ -224,7 +317,13 @@ pub fn run() {
             win_minimize,
             win_toggle_maximize,
             win_toggle_fullscreen,
-            win_close
+            win_is_maximized,
+            win_start_resize,
+            win_close,
+            ota_check_update,
+            ota_download_and_install,
+            ota_get_status,
+            ota_cleanup_old
         ])
         .run(tauri::generate_context!())
         .expect("error while running Video Player Pro Desktop");
