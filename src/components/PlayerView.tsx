@@ -1,0 +1,669 @@
+import React, { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  ArrowLeft,
+  Camera,
+  FlipHorizontal2,
+  Maximize,
+  Minimize2,
+  Pause,
+  PictureInPicture2,
+  Play,
+  RotateCcw,
+  RotateCw,
+  SkipBack,
+  SkipForward,
+  Sliders,
+  Sparkles,
+  Subtitles,
+  Volume2,
+  X
+} from "lucide-react";
+import { DesktopVideoItem, PlayerSnapshot, ThemeEngineId } from "../types";
+import { formatSec, SeekBar } from "./SeekBar";
+
+interface PlayerViewProps {
+  title: string;
+  target: string;
+  playlist: DesktopVideoItem[];
+  currentIndex: number;
+  startSec: number;
+  themeEngine: ThemeEngineId;
+  onProgressSave: (target: string, posSec: number, durSec: number) => void;
+  onSwitchIndex: (newIndex: number) => void;
+  onBack: () => void;
+}
+
+type ModalKind = "none" | "studio" | "tools";
+
+const EQ_LABELS = ["60Hz", "230Hz", "910Hz", "3.6k", "14k"];
+const EQ_PRESETS: { name: string; bands: number[] }[] = [
+  { name: "M\u1EB7c \u0111\u1ECBnh", bands: [0, 0, 0, 0, 0] },
+  { name: "Si\u00EAu tr\u1EA7m", bands: [7, 4, 0, 2, 4] },
+  { name: "R\u1EA1p phim", bands: [5, 3, -1, 4, 6] },
+  { name: "Gi\u1ECDng n\u00F3i", bands: [-3, 2, 6, 4, 1] }
+];
+
+export const PlayerView: React.FC<PlayerViewProps> = ({
+  title,
+  target,
+  playlist,
+  currentIndex,
+  startSec,
+  themeEngine,
+  onProgressSave,
+  onSwitchIndex,
+  onBack
+}) => {
+  const [snap, setSnap] = useState<PlayerSnapshot | null>(null);
+  const [showHud, setShowHud] = useState(true);
+  const [modal, setModal] = useState<ModalKind>("none");
+  const [studioTab, setStudioTab] = useState<"video" | "audio">("video");
+  const [toast, setToast] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const hideTimer = useRef<number | null>(null);
+  const lastSavedTick = useRef(0);
+  const eofHandledRef = useRef(false);
+
+  const hasPlaylist = playlist.length > 1 && currentIndex >= 0;
+  const hasPrev = hasPlaylist && currentIndex > 0;
+  const hasNext = hasPlaylist && currentIndex < playlist.length - 1;
+
+  const flashToast = (msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast(prev => (prev === msg ? null : prev)), 1800);
+  };
+
+  const bumpHud = () => {
+    setShowHud(true);
+    if (hideTimer.current) window.clearTimeout(hideTimer.current);
+    hideTimer.current = window.setTimeout(() => {
+      setShowHud(false);
+    }, 3000);
+  };
+
+  // Start playback whenever target changes
+  useEffect(() => {
+    eofHandledRef.current = false;
+    setErrorMsg(null);
+    invoke("mpv_play", { target, startSec }).catch((err) => {
+      setErrorMsg(String(err));
+    });
+    bumpHud();
+  }, [target, startSec]);
+
+  // Poll snapshot at 250ms & auto-next on EOF
+  useEffect(() => {
+    const id = window.setInterval(async () => {
+      try {
+        const s = await invoke<PlayerSnapshot>("mpv_get_snapshot");
+        setSnap(s);
+        lastSavedTick.current += 1;
+        if (s.active && s.durationSec > 5 && lastSavedTick.current % 8 === 0) {
+          onProgressSave(target, s.positionSec, s.durationSec);
+        }
+        if (s.eofReached && !eofHandledRef.current && hasNext) {
+          eofHandledRef.current = true;
+          onSwitchIndex(currentIndex + 1);
+        }
+      } catch {
+        // ignore polling error
+      }
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [target, hasNext, currentIndex, onProgressSave, onSwitchIndex]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code === "Space") {
+        e.preventDefault();
+        invoke("mpv_toggle_pause");
+        bumpHud();
+      } else if (e.code === "ArrowRight") {
+        invoke("mpv_seek_relative", { deltaSec: 5 });
+        flashToast("+5s");
+      } else if (e.code === "ArrowLeft") {
+        invoke("mpv_seek_relative", { deltaSec: -5 });
+        flashToast("-5s");
+      } else if (e.code === "ArrowUp") {
+        const nextVol = Math.min(200, Math.round((snap?.volume ?? 100) + 10));
+        invoke("mpv_set_volume", { volume: nextVol });
+        flashToast(`\u00C2m l\u01B0\u1EE3ng: ${nextVol}%`);
+      } else if (e.code === "ArrowDown") {
+        const nextVol = Math.max(0, Math.round((snap?.volume ?? 100) - 10));
+        invoke("mpv_set_volume", { volume: nextVol });
+        flashToast(`\u00C2m l\u01B0\u1EE3ng: ${nextVol}%`);
+      } else if (e.key.toLowerCase() === "f") {
+        invoke("win_toggle_fullscreen");
+      } else if (e.key.toLowerCase() === "m") {
+        invoke("mpv_set_mini_player", { enable: !(snap?.isMiniPlayer ?? false) });
+      } else if (e.code === "Escape") {
+        if (modal !== "none") setModal("none");
+        else handleExit();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [snap, modal]);
+
+  const handleExit = async () => {
+    if (snap && snap.durationSec > 5) {
+      onProgressSave(target, snap.positionSec, snap.durationSec);
+    }
+    await invoke("mpv_stop").catch(() => {});
+    onBack();
+  };
+
+  const applyVideoFilters = (patch: Partial<PlayerSnapshot>) => {
+    const cur = snap;
+    invoke("mpv_set_video_filters", {
+      saturation: patch.saturation ?? cur?.saturation ?? 0,
+      contrast: patch.contrast ?? cur?.contrast ?? 0,
+      brightness: patch.brightness ?? cur?.brightness ?? 0,
+      mirror: patch.mirror ?? cur?.mirror ?? false,
+      zoomPercent: patch.zoomPercent ?? cur?.zoomPercent ?? 100,
+      aspectMode: patch.aspectMode ?? cur?.aspectMode ?? "fit"
+    });
+  };
+
+  const isMini = snap?.isMiniPlayer ?? false;
+
+  // ===================== MINI PLAYER (PiP) MODE =====================
+  if (isMini) {
+    return (
+      <div
+        className="player-root"
+        onMouseMove={bumpHud}
+        onMouseLeave={() => setShowHud(false)}
+        onMouseDown={(e) => {
+          if ((e.target as HTMLElement).closest("button")) return;
+          getCurrentWindow().startDragging().catch(() => {});
+        }}
+      >
+        <div className={`mini-hud ${showHud ? "" : "hidden"}`}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+            <span style={{ fontSize: 12, fontWeight: 600, color: "#fff", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+              {title}
+            </span>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                className="icon-btn"
+                title="M\u1EDF r\u1ED9ng"
+                onClick={() => invoke("mpv_set_mini_player", { enable: false })}
+              >
+                <Maximize size={14} />
+              </button>
+              <button className="icon-btn danger" title="\u0110\u00F3ng" onClick={handleExit}>
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 14 }}>
+            <button
+              className="icon-btn"
+              disabled={hasPlaylist && !hasPrev}
+              style={{ opacity: hasPlaylist && !hasPrev ? 0.35 : 1 }}
+              onClick={() => {
+                if (hasPlaylist) {
+                  if (hasPrev) onSwitchIndex(currentIndex - 1);
+                } else {
+                  invoke("mpv_seek_relative", { deltaSec: -10 });
+                }
+              }}
+            >
+              {hasPlaylist ? <SkipBack size={16} /> : <RotateCcw size={16} />}
+            </button>
+
+            <button
+              className="icon-btn active"
+              style={{ width: 42, height: 42 }}
+              onClick={() => invoke("mpv_toggle_pause")}
+            >
+              {snap?.isPlaying ? <Pause size={20} /> : <Play size={20} />}
+            </button>
+
+            <button
+              className="icon-btn"
+              disabled={hasPlaylist && !hasNext}
+              style={{ opacity: hasPlaylist && !hasNext ? 0.35 : 1 }}
+              onClick={() => {
+                if (hasPlaylist) {
+                  if (hasNext) onSwitchIndex(currentIndex + 1);
+                } else {
+                  invoke("mpv_seek_relative", { deltaSec: 10 });
+                }
+              }}
+            >
+              {hasPlaylist ? <SkipForward size={16} /> : <RotateCw size={16} />}
+            </button>
+          </div>
+
+          <SeekBar
+            positionSec={snap?.positionSec ?? 0}
+            durationSec={snap?.durationSec ?? 1}
+            themeEngine={themeEngine}
+            onSeek={(sec) => invoke("mpv_seek_absolute", { sec })}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  // ===================== FULL PLAYER OVERLAY =====================
+  return (
+    <div
+      className="player-root"
+      onMouseMove={bumpHud}
+      onWheel={(e) => {
+        const delta = e.deltaY < 0 ? 5 : -5;
+        const nextVol = Math.min(200, Math.max(0, Math.round((snap?.volume ?? 100) + delta)));
+        invoke("mpv_set_volume", { volume: nextVol });
+        flashToast(`\u00C2m l\u01B0\u1EE3ng: ${nextVol}%`);
+      }}
+      onDoubleClick={(e) => {
+        if ((e.target as HTMLElement).closest(".player-hud-wrap, .bottom-sheet, button")) return;
+        invoke("win_toggle_fullscreen");
+      }}
+      onClick={(e) => {
+        if ((e.target as HTMLElement).closest(".player-hud-wrap, .bottom-sheet, button")) return;
+        if (modal !== "none") {
+          setModal("none");
+        } else {
+          invoke("mpv_toggle_pause");
+          bumpHud();
+        }
+      }}
+    >
+      {/* Top Drag Strip for Windowed Mode */}
+      <div
+        data-tauri-drag-region
+        style={{ position: "absolute", top: 0, left: 0, right: 0, height: 34, zIndex: 10 }}
+      />
+
+      {errorMsg && (
+        <div
+          className="optical-glass"
+          style={{
+            position: "absolute",
+            top: "50%",
+            left: "50%",
+            transform: "translate(-50%, -50%)",
+            padding: "18px 24px",
+            borderRadius: 18,
+            maxWidth: 460,
+            textAlign: "center",
+            zIndex: 50
+          }}
+        >
+          <div style={{ fontWeight: 700, color: "#FF5C8A", marginBottom: 8 }}>{"Kh\u00F4ng th\u1EC3 ph\u00E1t video"}</div>
+          <div style={{ fontSize: 13, color: "#fff", marginBottom: 14 }}>{errorMsg}</div>
+          <button className="pill-btn active" onClick={handleExit}>{"Quay l\u1EA1i"}</button>
+        </div>
+      )}
+
+      {toast && (
+        <div
+          className="optical-glass"
+          style={{
+            position: "absolute",
+            top: 26,
+            left: "50%",
+            transform: "translateX(-50%)",
+            padding: "8px 18px",
+            borderRadius: 99,
+            fontSize: 13,
+            fontWeight: 700,
+            color: "#fff",
+            zIndex: 45
+          }}
+        >
+          {toast}
+        </div>
+      )}
+
+      {/* Main Bottom Control Bar */}
+      {modal === "none" && (
+        <div
+          className={`player-hud-wrap ${themeEngine === "cinema_showcase" ? "cinema-hud" : "optical-glass"} ${showHud ? "" : "hidden"}`}
+        >
+          {/* Row 1: Back + Title + PiP + Fullscreen */}
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+            <button className="icon-btn" onClick={handleExit} title="Quay l\u1EA1i">
+              <ArrowLeft size={16} />
+            </button>
+            <div style={{ flex: 1, fontWeight: 600, fontSize: 14, color: "#fff", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+              {title}
+            </div>
+            {snap && snap.videoWidth > 0 && (
+              <span className="badge mono">{`${snap.videoWidth}x${snap.videoHeight}`}</span>
+            )}
+            <button
+              className="icon-btn"
+              title="Mini Player (PiP)"
+              onClick={() => invoke("mpv_set_mini_player", { enable: true })}
+            >
+              <PictureInPicture2 size={16} />
+            </button>
+            <button
+              className="icon-btn"
+              title="To\u00E0n m\u00E0n h\u00ECnh (F)"
+              onClick={() => invoke("win_toggle_fullscreen")}
+            >
+              <Maximize size={16} />
+            </button>
+          </div>
+
+          {/* Row 2: SeekBar */}
+          <SeekBar
+            positionSec={snap?.positionSec ?? 0}
+            durationSec={snap?.durationSec ?? 1}
+            themeEngine={themeEngine}
+            onSeek={(sec) => invoke("mpv_seek_absolute", { sec })}
+          />
+
+          {/* Row 3: Left (Speed & Volume) | Center (Prev / Play / Next) | Right (Studio & Tools) */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 10, gap: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button
+                className={`pill-btn ${(snap?.speed ?? 1) !== 1 ? "active" : ""}`}
+                onClick={() => {
+                  const speeds = [0.5, 0.75, 1, 1.25, 1.5, 2];
+                  const cur = snap?.speed ?? 1;
+                  const idx = speeds.findIndex(v => Math.abs(v - cur) < 0.05);
+                  const next = speeds[(idx + 1) % speeds.length];
+                  invoke("mpv_set_speed", { speed: next });
+                  flashToast(`T\u1ED1c \u0111\u1ED9: ${next}x`);
+                }}
+              >
+                {`${(snap?.speed ?? 1).toFixed(2).replace(/\.00$/, "")}x`}
+              </button>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 6, color: "#fff" }}>
+                <Volume2 size={16} />
+                <input
+                  type="range"
+                  min={0}
+                  max={200}
+                  value={Math.round(snap?.volume ?? 100)}
+                  onChange={(e) => invoke("mpv_set_volume", { volume: Number(e.target.value) })}
+                  style={{ width: 76, accentColor: "var(--accent)" }}
+                />
+                <span className="mono" style={{ fontSize: 11.5, minWidth: 34 }}>{`${Math.round(snap?.volume ?? 100)}%`}</span>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
+              <button
+                className="icon-btn"
+                disabled={hasPlaylist && !hasPrev}
+                style={{ width: 40, height: 40, opacity: hasPlaylist && !hasPrev ? 0.35 : 1 }}
+                onClick={() => {
+                  if (hasPlaylist) {
+                    if (hasPrev) onSwitchIndex(currentIndex - 1);
+                  } else {
+                    invoke("mpv_seek_relative", { deltaSec: -10 });
+                  }
+                }}
+              >
+                {hasPlaylist ? <SkipBack size={18} /> : <RotateCcw size={18} />}
+              </button>
+
+              <button
+                className="icon-btn active"
+                style={{ width: 50, height: 50 }}
+                onClick={() => invoke("mpv_toggle_pause")}
+              >
+                {snap?.isPlaying ? <Pause size={24} /> : <Play size={24} />}
+              </button>
+
+              <button
+                className="icon-btn"
+                disabled={hasPlaylist && !hasNext}
+                style={{ width: 40, height: 40, opacity: hasPlaylist && !hasNext ? 0.35 : 1 }}
+                onClick={() => {
+                  if (hasPlaylist) {
+                    if (hasNext) onSwitchIndex(currentIndex + 1);
+                  } else {
+                    invoke("mpv_seek_relative", { deltaSec: 10 });
+                  }
+                }}
+              >
+                {hasPlaylist ? <SkipForward size={18} /> : <RotateCw size={18} />}
+              </button>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button className="pill-btn" onClick={() => setModal("studio")}>
+                <Sparkles size={14} />
+                <span>{"Studio"}</span>
+              </button>
+              <button className="icon-btn" style={{ width: 38, height: 38 }} onClick={() => setModal("tools")} title="Ti\u1EC7n \u00EDch & Ph\u1EE5 \u0111\u1EC1">
+                <Sliders size={16} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pro Studio Bottom Sheet */}
+      {modal === "studio" && (
+        <div className="bottom-sheet optical-glass">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, color: "#fff" }}>
+              <Sparkles size={16} color="var(--accent)" />
+              <span>{"Pro Studio"}</span>
+            </div>
+            <button className="icon-btn" onClick={() => setModal("none")}><X size={15} /></button>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+            <button className={`pill-btn ${studioTab === "video" ? "active" : ""}`} style={{ flex: 1, justifyContent: "center" }} onClick={() => setStudioTab("video")}>
+              {"H\u00ECnh \u1EA3nh & A-B"}
+            </button>
+            <button className={`pill-btn ${studioTab === "audio" ? "active" : ""}`} style={{ flex: 1, justifyContent: "center" }} onClick={() => setStudioTab("audio")}>
+              {"\u00C2m thanh & EQ"}
+            </button>
+          </div>
+
+          {studioTab === "video" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, color: "#fff" }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                <button className={`pill-btn ${snap?.abLoopA !== null ? "active" : ""}`} onClick={() => invoke("mpv_set_ab_loop", { point: "a" })}>
+                  {snap?.abLoopA !== null && snap?.abLoopA !== undefined ? `A: ${formatSec(snap.abLoopA)}` : "\u0110\u1EB7t A"}
+                </button>
+                <button className={`pill-btn ${snap?.abLoopB !== null ? "active" : ""}`} onClick={() => invoke("mpv_set_ab_loop", { point: "b" })}>
+                  {snap?.abLoopB !== null && snap?.abLoopB !== undefined ? `B: ${formatSec(snap.abLoopB)}` : "\u0110\u1EB7t B"}
+                </button>
+                {(snap?.abLoopA !== null || snap?.abLoopB !== null) && (
+                  <button className="pill-btn" onClick={() => invoke("mpv_set_ab_loop", { point: "clear" })}>{"X\u00F3a A-B"}</button>
+                )}
+                <button className="pill-btn" onClick={() => invoke("mpv_frame_step", { forward: false })}>{"-1 Frame"}</button>
+                <button className="pill-btn" onClick={() => invoke("mpv_frame_step", { forward: true })}>{"+1 Frame"}</button>
+                <button
+                  className={`pill-btn ${snap?.mirror ? "active" : ""}`}
+                  onClick={() => applyVideoFilters({ mirror: !(snap?.mirror ?? false) })}
+                >
+                  <FlipHorizontal2 size={14} />
+                  <span>{"L\u1EADt g\u01B0\u01A1ng"}</span>
+                </button>
+                <button
+                  className="pill-btn"
+                  onClick={() => applyVideoFilters({ saturation: 0, contrast: 0, brightness: 0, zoomPercent: 100, mirror: false })}
+                >
+                  {"M\u1EB7c \u0111\u1ECBnh"}
+                </button>
+              </div>
+
+              {[
+                { label: "\u0110\u1ED9 t\u01B0\u01A1i m\u00E0u", min: -100, max: 100, val: snap?.saturation ?? 0, key: "saturation" as const },
+                { label: "T\u01B0\u01A1ng ph\u1EA3n", min: -100, max: 100, val: snap?.contrast ?? 0, key: "contrast" as const },
+                { label: "\u0110\u1ED9 s\u00E1ng", min: -100, max: 100, val: snap?.brightness ?? 0, key: "brightness" as const },
+                { label: "Ph\u00F3ng to (%)", min: 100, max: 400, val: snap?.zoomPercent ?? 100, key: "zoomPercent" as const }
+              ].map((row) => (
+                <div key={row.key} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12.5 }}>
+                  <span style={{ width: 96 }}>{row.label}</span>
+                  <input
+                    type="range"
+                    min={row.min}
+                    max={row.max}
+                    value={row.val}
+                    onChange={(e) => applyVideoFilters({ [row.key]: Number(e.target.value) })}
+                    style={{ flex: 1, accentColor: "var(--accent)" }}
+                  />
+                  <span className="mono" style={{ width: 42, textAlign: "right", color: "var(--accent)" }}>{row.val}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, color: "#fff" }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                {EQ_PRESETS.map((p) => (
+                  <button key={p.name} className="pill-btn" onClick={() => invoke("mpv_set_eq_bands", { bands: p.bands })}>
+                    {p.name}
+                  </button>
+                ))}
+              </div>
+              {EQ_LABELS.map((lbl, idx) => {
+                const val = snap?.eqBands?.[idx] ?? 0;
+                return (
+                  <div key={lbl} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12.5 }}>
+                    <span className="mono" style={{ width: 52 }}>{lbl}</span>
+                    <input
+                      type="range"
+                      min={-12}
+                      max={12}
+                      step={1}
+                      value={val}
+                      onChange={(e) => {
+                        const next = [...(snap?.eqBands ?? [0, 0, 0, 0, 0])];
+                        next[idx] = Number(e.target.value);
+                        invoke("mpv_set_eq_bands", { bands: next });
+                      }}
+                      style={{ flex: 1, accentColor: "var(--accent)" }}
+                    />
+                    <span className="mono" style={{ width: 44, textAlign: "right", color: "var(--accent)" }}>{`${val >= 0 ? "+" : ""}${val}dB`}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tools & Subtitles Bottom Sheet */}
+      {modal === "tools" && (
+        <div className="bottom-sheet optical-glass">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, color: "#fff" }}>
+              <Sliders size={16} color="var(--accent)" />
+              <span>{"Ti\u1EC7n \u00EDch & Ph\u1EE5 \u0111\u1EC1"}</span>
+            </div>
+            <button className="icon-btn" onClick={() => setModal("none")}><X size={15} /></button>
+          </div>
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+            <button
+              className="pill-btn"
+              onClick={async () => {
+                setModal("none");
+                try {
+                  const saved = await invoke<string>("mpv_screenshot");
+                  flashToast(`\u0110\u00E3 ch\u1EE5p \u1EA3nh: ${saved.split("\\").pop()}`);
+                } catch (e) {
+                  flashToast(`L\u1ED7i: ${String(e)}`);
+                }
+              }}
+            >
+              <Camera size={14} />
+              <span>{"Ch\u1EE5p khung h\u00ECnh"}</span>
+            </button>
+
+            <button
+              className="pill-btn"
+              onClick={() => {
+                setModal("none");
+                invoke("mpv_set_mini_player", { enable: true });
+              }}
+            >
+              <Minimize2 size={14} />
+              <span>{"Mini Player (PiP)"}</span>
+            </button>
+
+            {(["fit", "zoom", "fill"] as const).map((m) => (
+              <button
+                key={m}
+                className={`pill-btn ${(snap?.aspectMode ?? "fit") === m ? "active" : ""}`}
+                onClick={() => applyVideoFilters({ aspectMode: m })}
+              >
+                {m === "fit" ? "V\u1EEBa khung" : m === "zoom" ? "C\u1EAFt tr\u00E0n" : "K\u00E9o gi\u00E3n"}
+              </button>
+            ))}
+          </div>
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+            <button
+              className={`pill-btn ${snap?.subVisible ? "active" : ""}`}
+              onClick={() =>
+                invoke("mpv_set_subtitle_style", {
+                  visible: !(snap?.subVisible ?? true),
+                  scale: snap?.subScale ?? 1.0,
+                  color: snap?.subColor ?? "#FFFFFF"
+                })
+              }
+            >
+              <Subtitles size={14} />
+              <span>{snap?.subVisible ? "Ph\u1EE5 \u0111\u1EC1: B\u1EACT" : "Ph\u1EE5 \u0111\u1EC1: T\u1EAET"}</span>
+            </button>
+
+            <button
+              className="pill-btn"
+              onClick={async () => {
+                const subPath = await invoke<string | null>("pick_subtitle_file");
+                if (subPath) {
+                  await invoke("mpv_add_subtitle", { path: subPath });
+                  flashToast("\u0110\u00E3 n\u1EA1p ph\u1EE5 \u0111\u1EC1 ngo\u00E0i");
+                }
+              }}
+            >
+              {"M\u1EDF file .SRT / .ASS"}
+            </button>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12.5, color: "#fff" }}>
+            <span>{"C\u1EE1 & M\u00E0u:"}</span>
+            {[
+              { lbl: "Nh\u1ECF", val: 0.75 },
+              { lbl: "V\u1EEBa", val: 1.0 },
+              { lbl: "L\u1EDBn", val: 1.35 }
+            ].map((sz) => (
+              <button
+                key={sz.lbl}
+                className={`pill-btn ${Math.abs((snap?.subScale ?? 1) - sz.val) < 0.05 ? "active" : ""}`}
+                onClick={() => invoke("mpv_set_subtitle_style", { visible: true, scale: sz.val, color: snap?.subColor ?? "#FFFFFF" })}
+              >
+                {sz.lbl}
+              </button>
+            ))}
+            {[
+              { lbl: "Tr\u1EAFng", col: "#FFFFFF" },
+              { lbl: "V\u00E0ng", col: "#FFEA00" },
+              { lbl: "Cyan", col: "#00F0FF" }
+            ].map((c) => (
+              <button
+                key={c.col}
+                className={`pill-btn ${(snap?.subColor ?? "#FFFFFF") === c.col ? "active" : ""}`}
+                style={{ color: (snap?.subColor ?? "#FFFFFF") === c.col ? "#fff" : c.col }}
+                onClick={() => invoke("mpv_set_subtitle_style", { visible: true, scale: snap?.subScale ?? 1.0, color: c.col })}
+              >
+                {c.lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

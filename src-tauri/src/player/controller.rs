@@ -1,0 +1,411 @@
+use crate::player::mpv_ffi::MpvHandle;
+use directories::UserDirs;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{LogicalSize, WebviewWindow};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerSnapshot {
+    pub active: bool,
+    pub is_playing: bool,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub volume: f64,
+    pub speed: f64,
+    pub video_width: i64,
+    pub video_height: i64,
+    pub is_mini_player: bool,
+    pub ab_loop_a: Option<f64>,
+    pub ab_loop_b: Option<f64>,
+    pub saturation: i32,
+    pub contrast: i32,
+    pub brightness: i32,
+    pub mirror: bool,
+    pub zoom_percent: i32,
+    pub sub_visible: bool,
+    pub sub_scale: f64,
+    pub sub_color: String,
+    pub eq_bands: Vec<f32>,
+    pub aspect_mode: String,
+    pub eof_reached: bool,
+}
+
+struct MpvStateInner {
+    mpv: Option<MpvHandle>,
+    active: bool,
+    is_mini_player: bool,
+    saved_normal_size: (f64, f64),
+    ab_loop_a: Option<f64>,
+    ab_loop_b: Option<f64>,
+    saturation: i32,
+    contrast: i32,
+    brightness: i32,
+    mirror: bool,
+    zoom_percent: i32,
+    sub_visible: bool,
+    sub_scale: f64,
+    sub_color: String,
+    eq_bands: Vec<f32>,
+    aspect_mode: String,
+}
+
+impl Default for MpvStateInner {
+    fn default() -> Self {
+        Self {
+            mpv: None,
+            active: false,
+            is_mini_player: false,
+            saved_normal_size: (1220.0, 760.0),
+            ab_loop_a: None,
+            ab_loop_b: None,
+            saturation: 0,
+            contrast: 0,
+            brightness: 0,
+            mirror: false,
+            zoom_percent: 100,
+            sub_visible: true,
+            sub_scale: 1.0,
+            sub_color: "#FFFFFF".to_string(),
+            eq_bands: vec![0.0, 0.0, 0.0, 0.0, 0.0],
+            aspect_mode: "fit".to_string(),
+        }
+    }
+}
+
+pub struct PlayerController {
+    inner: Mutex<MpvStateInner>,
+}
+
+impl Default for PlayerController {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(MpvStateInner::default()),
+        }
+    }
+}
+
+impl PlayerController {
+    fn ensure_mpv<'a>(inner: &'a mut MpvStateInner, window: &WebviewWindow) -> Result<&'a MpvHandle, String> {
+        if inner.mpv.is_none() {
+            let handle = window.window_handle().map_err(|e| e.to_string())?;
+            let wid = match handle.as_raw() {
+                RawWindowHandle::Win32(h) => h.hwnd.get() as i64,
+                _ => return Err("Ch\u{1EC9} h\u{1ED7} tr\u{1EE3} c\u{1EED}a s\u{1ED5} Windows Win32".to_string()),
+            };
+            inner.mpv = Some(MpvHandle::new(wid)?);
+        }
+        Ok(inner.mpv.as_ref().unwrap())
+    }
+
+    pub fn play(&self, window: &WebviewWindow, target: &str, start_sec: f64) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = Self::ensure_mpv(&mut inner, window)?;
+        mpv.command(&["loadfile", target, "replace"])?;
+        let _ = mpv.set_flag("pause", false);
+        if start_sec > 2.0 {
+            let _ = mpv.set_double("start", start_sec);
+            let s = format!("{start_sec:.2}");
+            let _ = mpv.command(&["seek", &s, "absolute"]);
+        }
+        let _ = mpv.set_string("ab-loop-a", "no");
+        let _ = mpv.set_string("ab-loop-b", "no");
+        inner.active = true;
+        inner.ab_loop_a = None;
+        inner.ab_loop_b = None;
+        Ok(())
+    }
+
+    pub fn stop(&self, window: &WebviewWindow) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        if let Some(mpv) = &inner.mpv {
+            let _ = mpv.command(&["stop"]);
+        }
+        inner.active = false;
+        if inner.is_mini_player {
+            inner.is_mini_player = false;
+            let _ = window.set_always_on_top(false);
+            let (w, h) = inner.saved_normal_size;
+            let _ = window.set_size(LogicalSize::new(w, h));
+        }
+        Ok(())
+    }
+
+    pub fn toggle_pause(&self) -> Result<bool, String> {
+        let inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        let paused = mpv.get_flag("pause").unwrap_or(false);
+        mpv.set_flag("pause", !paused)?;
+        Ok(paused)
+    }
+
+    pub fn seek_absolute(&self, sec: f64) -> Result<(), String> {
+        let inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        let s = format!("{:.2}", sec.max(0.0));
+        mpv.command(&["seek", &s, "absolute"])
+    }
+
+    pub fn seek_relative(&self, delta_sec: f64) -> Result<(), String> {
+        let inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        let s = format!("{:.2}", delta_sec);
+        mpv.command(&["seek", &s, "relative"])
+    }
+
+    pub fn frame_step(&self, forward: bool) -> Result<(), String> {
+        let inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        mpv.command(&[if forward { "frame-step" } else { "frame-back-step" }])
+    }
+
+    pub fn set_volume(&self, vol: f64) -> Result<(), String> {
+        let inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        mpv.set_double("volume", vol.clamp(0.0, 200.0))
+    }
+
+    pub fn set_speed(&self, speed: f64) -> Result<(), String> {
+        let inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        mpv.set_double("speed", speed.clamp(0.25, 4.0))
+    }
+
+    pub fn set_ab_loop(&self, point: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        let now = mpv.get_double("time-pos").unwrap_or(0.0);
+        match point {
+            "a" => {
+                mpv.set_double("ab-loop-a", now)?;
+                inner.ab_loop_a = Some(now);
+            }
+            "b" => {
+                if inner.ab_loop_a.is_none() {
+                    let _ = mpv.set_double("ab-loop-a", 0.0);
+                    inner.ab_loop_a = Some(0.0);
+                }
+                mpv.set_double("ab-loop-b", now)?;
+                inner.ab_loop_b = Some(now);
+            }
+            _ => {
+                let _ = mpv.set_string("ab-loop-a", "no");
+                let _ = mpv.set_string("ab-loop-b", "no");
+                inner.ab_loop_a = None;
+                inner.ab_loop_b = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_video_filters(
+        &self,
+        saturation: i32,
+        contrast: i32,
+        brightness: i32,
+        mirror: bool,
+        zoom_percent: i32,
+        aspect_mode: &str,
+    ) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        let sat = saturation.clamp(-100, 100);
+        let con = contrast.clamp(-100, 100);
+        let bri = brightness.clamp(-100, 100);
+        let z = zoom_percent.clamp(100, 400);
+
+        let _ = mpv.set_double("saturation", sat as f64);
+        let _ = mpv.set_double("contrast", con as f64);
+        let _ = mpv.set_double("brightness", bri as f64);
+        let _ = mpv.set_string("vf", if mirror { "hflip" } else { "" });
+        let log2_zoom = (z as f64 / 100.0).log2();
+        let _ = mpv.set_double("video-zoom", log2_zoom);
+
+        match aspect_mode {
+            "zoom" => {
+                let _ = mpv.set_double("panscan", 1.0);
+                let _ = mpv.set_string("keepaspect", "yes");
+            }
+            "fill" => {
+                let _ = mpv.set_double("panscan", 0.0);
+                let _ = mpv.set_string("keepaspect", "no");
+            }
+            _ => {
+                let _ = mpv.set_double("panscan", 0.0);
+                let _ = mpv.set_string("keepaspect", "yes");
+            }
+        }
+
+        inner.saturation = sat;
+        inner.contrast = con;
+        inner.brightness = bri;
+        inner.mirror = mirror;
+        inner.zoom_percent = z;
+        inner.aspect_mode = aspect_mode.to_string();
+        Ok(())
+    }
+
+    pub fn set_eq_bands(&self, bands: Vec<f32>) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        let freqs = [60, 230, 910, 3600, 14000];
+        let norm: Vec<f32> = (0..5)
+            .map(|i| bands.get(i).copied().unwrap_or(0.0).clamp(-12.0, 12.0))
+            .collect();
+
+        let is_flat = norm.iter().all(|g| g.abs() < 0.2);
+        if is_flat {
+            let _ = mpv.set_string("af", "");
+        } else {
+            let chain: Vec<String> = freqs
+                .iter()
+                .zip(norm.iter())
+                .map(|(f, g)| format!("equalizer=f={f}:width_type=o:w=1:g={g:.1}"))
+                .collect();
+            let af = format!("lavfi=[{}]", chain.join(","));
+            let _ = mpv.set_string("af", &af);
+        }
+        inner.eq_bands = norm;
+        Ok(())
+    }
+
+    pub fn set_subtitle_style(&self, visible: bool, scale: f64, color: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        let _ = mpv.set_flag("sub-visibility", visible);
+        let sc = scale.clamp(0.5, 2.5);
+        let _ = mpv.set_double("sub-scale", sc);
+        let _ = mpv.set_string("sub-color", color);
+        inner.sub_visible = visible;
+        inner.sub_scale = sc;
+        inner.sub_color = color.to_string();
+        Ok(())
+    }
+
+    pub fn add_subtitle_file(&self, path: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        mpv.command(&["sub-add", path, "select"])?;
+        let _ = mpv.set_flag("sub-visibility", true);
+        inner.sub_visible = true;
+        Ok(())
+    }
+
+    pub fn take_screenshot(&self) -> Result<String, String> {
+        let inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+        let pic_dir = UserDirs::new()
+            .and_then(|u| u.picture_dir().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| std::env::temp_dir())
+            .join("VideoPlayerPro");
+        std::fs::create_dir_all(&pic_dir).map_err(|e| e.to_string())?;
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let out_file = pic_dir.join(format!("Snapshot_{ts}.png"));
+        let out_str = out_file.to_string_lossy().to_string();
+        mpv.command(&["screenshot-to-file", &out_str, "video"])?;
+        Ok(out_str)
+    }
+
+    pub fn set_mini_player(&self, window: &WebviewWindow, enable: bool) -> Result<bool, String> {
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let (vw, vh) = if let Some(mpv) = &inner.mpv {
+            (mpv.get_i64("dwidth").unwrap_or(16), mpv.get_i64("dheight").unwrap_or(9))
+        } else {
+            (16, 9)
+        };
+
+        if enable {
+            if !inner.is_mini_player {
+                if let Ok(sz) = window.outer_size() {
+                    let sf = window.scale_factor().unwrap_or(1.0);
+                    inner.saved_normal_size = ((sz.width as f64 / sf).max(800.0), (sz.height as f64 / sf).max(520.0));
+                }
+            }
+            let _ = window.set_fullscreen(false);
+            let _ = window.unmaximize();
+            let _ = window.set_always_on_top(true);
+
+            // Tu dong doi dang cua so Mini Player theo video Doc / Ngang
+            let ratio = if vw > 0 && vh > 0 {
+                (vw as f64 / vh as f64).clamp(0.45, 2.35)
+            } else {
+                16.0 / 9.0
+            };
+            let (target_w, target_h) = if ratio < 0.9 {
+                // Video Doc (9:16)
+                let h = 460.0;
+                ((h * ratio).clamp(260.0, 420.0), h)
+            } else {
+                // Video Ngang (16:9)
+                let w = 440.0;
+                (w, (w / ratio).clamp(200.0, 360.0))
+            };
+            let _ = window.set_size(LogicalSize::new(target_w, target_h));
+            inner.is_mini_player = true;
+        } else {
+            let _ = window.set_always_on_top(false);
+            let (w, h) = inner.saved_normal_size;
+            let _ = window.set_size(LogicalSize::new(w, h));
+            inner.is_mini_player = false;
+        }
+        Ok(inner.is_mini_player)
+    }
+
+    pub fn snapshot(&self) -> PlayerSnapshot {
+        let inner = self.inner.lock().unwrap();
+        if let Some(mpv) = &inner.mpv {
+            let paused = mpv.get_flag("pause").unwrap_or(true);
+            PlayerSnapshot {
+                active: inner.active,
+                is_playing: inner.active && !paused,
+                position_sec: mpv.get_double("time-pos").unwrap_or(0.0),
+                duration_sec: mpv.get_double("duration").unwrap_or(0.0),
+                volume: mpv.get_double("volume").unwrap_or(100.0),
+                speed: mpv.get_double("speed").unwrap_or(1.0),
+                video_width: mpv.get_i64("dwidth").unwrap_or(0),
+                video_height: mpv.get_i64("dheight").unwrap_or(0),
+                is_mini_player: inner.is_mini_player,
+                ab_loop_a: inner.ab_loop_a,
+                ab_loop_b: inner.ab_loop_b,
+                saturation: inner.saturation,
+                contrast: inner.contrast,
+                brightness: inner.brightness,
+                mirror: inner.mirror,
+                zoom_percent: inner.zoom_percent,
+                sub_visible: inner.sub_visible,
+                sub_scale: inner.sub_scale,
+                sub_color: inner.sub_color.clone(),
+                eq_bands: inner.eq_bands.clone(),
+                aspect_mode: inner.aspect_mode.clone(),
+                eof_reached: mpv.get_flag("eof-reached").unwrap_or(false),
+            }
+        } else {
+            PlayerSnapshot {
+                active: false,
+                is_playing: false,
+                position_sec: 0.0,
+                duration_sec: 0.0,
+                volume: 100.0,
+                speed: 1.0,
+                video_width: 0,
+                video_height: 0,
+                is_mini_player: false,
+                ab_loop_a: None,
+                ab_loop_b: None,
+                saturation: 0,
+                contrast: 0,
+                brightness: 0,
+                mirror: false,
+                zoom_percent: 100,
+                sub_visible: true,
+                sub_scale: 1.0,
+                sub_color: "#FFFFFF".to_string(),
+                eq_bands: vec![0.0; 5],
+                aspect_mode: "fit".to_string(),
+                eof_reached: false,
+            }
+        }
+    }
+}

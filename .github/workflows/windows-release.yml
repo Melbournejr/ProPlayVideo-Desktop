@@ -1,0 +1,152 @@
+name: Windows MSI Release CI/CD
+
+on:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Determine Version & Metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $repoName = "${{ github.repository }}".Split("/")[-1]
+          $runNum = [int]"${{ github.run_number }}"
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $verName = "${{ github.ref }}".Replace("refs/tags/v", "")
+          } else {
+            $verName = "1.0.$runNum"
+          }
+          $verCode = 100 + $runNum
+          echo "repo_name=$repoName" >> $env:GITHUB_OUTPUT
+          echo "version_name=$verName" >> $env:GITHUB_OUTPUT
+          echo "version_code=$verCode" >> $env:GITHUB_OUTPUT
+          echo "tag_name=v$verName" >> $env:GITHUB_OUTPUT
+          echo "msi_name=$repoName-v$verName-x64.msi" >> $env:GITHUB_OUTPUT
+
+          # Sync version into tauri.conf.json & Cargo.toml (WiX requires X.Y.Z)
+          $confPath = "src-tauri/tauri.conf.json"
+          $conf = Get-Content $confPath -Raw | ConvertFrom-Json
+          $conf.version = $verName
+          $conf | ConvertTo-Json -Depth 10 | Set-Content $confPath -Encoding UTF8
+
+          $cargoPath = "src-tauri/Cargo.toml"
+          $cargoTxt = Get-Content $cargoPath -Raw
+          $cargoTxt = $cargoTxt -replace '(?m)^version = ".*"', "version = `"$verName`""
+          Set-Content $cargoPath $cargoTxt -Encoding UTF8
+
+      - name: Download libmpv-2.dll (x86_64 Windows)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $headers = @{ "User-Agent" = "VideoPlayerPro-CI"; "Authorization" = "Bearer $env:GH_TOKEN" }
+          $repos = @("shinchiro/mpv-winbuild-cmake", "zhongfly/mpv-winbuild")
+          $downloadUrl = $null
+
+          foreach ($r in $repos) {
+            try {
+              $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$r/releases/latest" -Headers $headers
+              $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-\d.*\.7z$" -and $_.name -notmatch "v3" } | Select-Object -First 1
+              if (-not $asset) {
+                $asset = $rel.assets | Where-Object { $_.name -match "mpv-dev-x86_64.*\.7z$" } | Select-Object -First 1
+              }
+              if ($asset) {
+                $downloadUrl = $asset.browser_download_url
+                Write-Host "Found libmpv archive from $r : $($asset.name)"
+                break
+              }
+            } catch {
+              Write-Host "Fallback check on $r failed: $_"
+            }
+          }
+
+          if (-not $downloadUrl) { throw "Could not locate mpv-dev-x86_64 .7z asset from GitHub Releases" }
+
+          $tmpDir = "$env:TEMP\mpv_dl"
+          New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+          $arcPath = "$tmpDir\mpv-dev.7z"
+          Invoke-WebRequest -Uri $downloadUrl -OutFile $arcPath -Headers $headers
+
+          7z x $arcPath "-o$tmpDir\extracted" -y | Out-Null
+          $dll = Get-ChildItem -Path "$tmpDir\extracted" -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
+          if (-not $dll) { throw "libmpv-2.dll not found inside archive!" }
+
+          New-Item -ItemType Directory -Path "src-tauri\libs" -Force | Out-Null
+          Copy-Item $dll.FullName "src-tauri\libs\libmpv-2.dll" -Force
+          Write-Host "Copied libmpv-2.dll ($([math]::Round($dll.Length / 1MB, 2)) MB)"
+
+      - name: Install Frontend Dependencies
+        run: npm install
+
+      - name: Build Tauri v2 MSI Installer
+        run: npx tauri build --bundles msi
+
+      - name: Package MSI + SHA-256 + version.json
+        id: package_ota
+        shell: pwsh
+        run: |
+          $rawMsi = Get-ChildItem -Path "src-tauri\target\release\bundle\msi" -Filter "*.msi" | Select-Object -First 1
+          if (-not $rawMsi) { throw "MSI output not found!" }
+
+          $outDir = "release-artifacts"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          $msiName = "${{ steps.meta.outputs.msi_name }}"
+          $targetMsi = Join-Path $outDir $msiName
+          Copy-Item $rawMsi.FullName $targetMsi -Force
+
+          $hash = (Get-FileHash -Path $targetMsi -Algorithm SHA256).Hash.ToLower()
+          $shaPath = "$targetMsi.sha256"
+          "$hash  $msiName" | Set-Content -Path $shaPath -Encoding UTF8
+
+          $jsonPath = Join-Path $outDir "version.json"
+          @{
+            versionCode = [int]"${{ steps.meta.outputs.version_code }}"
+            versionName = "${{ steps.meta.outputs.version_name }}"
+            sha256      = $hash
+            msiName     = $msiName
+          } | ConvertTo-Json | Set-Content -Path $jsonPath -Encoding UTF8
+
+          echo "msi_path=$targetMsi" >> $env:GITHUB_OUTPUT
+          echo "sha_path=$shaPath" >> $env:GITHUB_OUTPUT
+          echo "json_path=$jsonPath" >> $env:GITHUB_OUTPUT
+          echo "sha256_hex=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: "${{ steps.meta.outputs.repo_name }} ${{ steps.meta.outputs.tag_name }}"
+          body: |
+            Bản cài đặt Windows MSI **${{ steps.meta.outputs.msi_name }}** (Rust + Tauri v2 + libmpv D3D11).
+            VersionCode: ${{ steps.meta.outputs.version_code }}
+            SHA-256: `${{ steps.package_ota.outputs.sha256_hex }}`
+          files: |
+            ${{ steps.package_ota.outputs.msi_path }}
+            ${{ steps.package_ota.outputs.sha_path }}
+            ${{ steps.package_ota.outputs.json_path }}
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
