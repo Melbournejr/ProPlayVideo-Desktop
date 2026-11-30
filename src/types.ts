@@ -1,4 +1,7 @@
 export type ThemeEngineId = "liquid_glass" | "cinema_showcase" | "pro_monitor" | "pure_amoled";
+export type FolderViewMode = "grid" | "compact" | "list";
+export type FolderSortMode = "name_asc" | "newest" | "most_videos" | "largest";
+export type VideoViewMode = "grid" | "list";
 
 export interface DesktopVideoItem {
   id: string;
@@ -16,6 +19,9 @@ export interface DesktopFolderSummary {
   path: string;
   count: number;
   totalSize: number;
+  previewPath: string;
+  previewModifiedMs: number;
+  latestModifiedMs: number;
 }
 
 export interface LibraryScanResult {
@@ -35,6 +41,9 @@ export interface AppPersistedState {
   subVariant: string;
   glassAccent: string;
   lightMode: boolean;
+  folderViewMode: FolderViewMode;
+  folderSort: FolderSortMode;
+  videoViewMode: VideoViewMode;
   customFolders: string[];
   positions: Record<string, WatchProgressEntry>;
   watchLater: string[];

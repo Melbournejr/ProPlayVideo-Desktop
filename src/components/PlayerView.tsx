@@ -63,6 +63,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const [toast, setToast] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const hideTimer = useRef<number | null>(null);
+  const hudHoveredRef = useRef(false);
   const lastSavedTick = useRef(0);
   const eofHandledRef = useRef(false);
 
@@ -72,18 +73,23 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
 
   const flashToast = (msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(prev => (prev === msg ? null : prev)), 1800);
+    window.setTimeout(() => setToast(prev => (prev === msg ? null : prev)), 1500);
+  };
+
+  const scheduleHide = (delayMs = 1300) => {
+    if (hideTimer.current) window.clearTimeout(hideTimer.current);
+    hideTimer.current = window.setTimeout(() => {
+      if (!hudHoveredRef.current) {
+        setShowHud(false);
+      }
+    }, delayMs);
   };
 
   const bumpHud = () => {
     setShowHud(true);
-    if (hideTimer.current) window.clearTimeout(hideTimer.current);
-    hideTimer.current = window.setTimeout(() => {
-      setShowHud(false);
-    }, 3000);
+    scheduleHide(1300);
   };
 
-  // Start playback whenever target changes
   useEffect(() => {
     eofHandledRef.current = false;
     setErrorMsg(null);
@@ -93,7 +99,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     bumpHud();
   }, [target, startSec]);
 
-  // Poll snapshot at 250ms & auto-next on EOF
   useEffect(() => {
     const id = window.setInterval(async () => {
       try {
@@ -114,7 +119,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     return () => window.clearInterval(id);
   }, [target, hasNext, currentIndex, onProgressSave, onSwitchIndex]);
 
-  // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.code === "Space") {
@@ -174,9 +178,12 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   if (isMini) {
     return (
       <div
-        className="player-root"
+        className={`player-root ${!showHud ? "cursor-hidden" : ""}`}
         onMouseMove={bumpHud}
-        onMouseLeave={() => setShowHud(false)}
+        onMouseLeave={() => {
+          hudHoveredRef.current = false;
+          setShowHud(false);
+        }}
         onMouseDown={(e) => {
           if ((e.target as HTMLElement).closest("button")) return;
           getCurrentWindow().startDragging().catch(() => {});
@@ -184,28 +191,29 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       >
         <div className={`mini-hud ${showHud ? "" : "hidden"}`}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: "#fff", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+            <span style={{ fontSize: 11.5, fontWeight: 600, color: "#fff", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
               {title}
             </span>
-            <div style={{ display: "flex", gap: 6 }}>
+            <div style={{ display: "flex", gap: 5 }}>
               <button
                 className="icon-btn"
+                style={{ width: 28, height: 28 }}
                 title="M\u1EDF r\u1ED9ng"
                 onClick={() => invoke("mpv_set_mini_player", { enable: false })}
               >
-                <Maximize size={14} />
+                <Maximize size={13} />
               </button>
-              <button className="icon-btn danger" title="\u0110\u00F3ng" onClick={handleExit}>
-                <X size={14} />
+              <button className="icon-btn danger" style={{ width: 28, height: 28 }} title="\u0110\u00F3ng" onClick={handleExit}>
+                <X size={13} />
               </button>
             </div>
           </div>
 
-          <div style={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 14 }}>
+          <div style={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 12 }}>
             <button
               className="icon-btn"
+              style={{ width: 32, height: 32, opacity: hasPlaylist && !hasPrev ? 0.35 : 1 }}
               disabled={hasPlaylist && !hasPrev}
-              style={{ opacity: hasPlaylist && !hasPrev ? 0.35 : 1 }}
               onClick={() => {
                 if (hasPlaylist) {
                   if (hasPrev) onSwitchIndex(currentIndex - 1);
@@ -214,21 +222,21 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                 }
               }}
             >
-              {hasPlaylist ? <SkipBack size={16} /> : <RotateCcw size={16} />}
+              {hasPlaylist ? <SkipBack size={15} /> : <RotateCcw size={15} />}
             </button>
 
             <button
               className="icon-btn active"
-              style={{ width: 42, height: 42 }}
+              style={{ width: 38, height: 38 }}
               onClick={() => invoke("mpv_toggle_pause")}
             >
-              {snap?.isPlaying ? <Pause size={20} /> : <Play size={20} />}
+              {snap?.isPlaying ? <Pause size={18} /> : <Play size={18} />}
             </button>
 
             <button
               className="icon-btn"
+              style={{ width: 32, height: 32, opacity: hasPlaylist && !hasNext ? 0.35 : 1 }}
               disabled={hasPlaylist && !hasNext}
-              style={{ opacity: hasPlaylist && !hasNext ? 0.35 : 1 }}
               onClick={() => {
                 if (hasPlaylist) {
                   if (hasNext) onSwitchIndex(currentIndex + 1);
@@ -237,7 +245,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                 }
               }}
             >
-              {hasPlaylist ? <SkipForward size={16} /> : <RotateCw size={16} />}
+              {hasPlaylist ? <SkipForward size={15} /> : <RotateCw size={15} />}
             </button>
           </div>
 
@@ -252,11 +260,19 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     );
   }
 
-  // ===================== FULL PLAYER OVERLAY =====================
+  // ===================== COMPACT FULL PLAYER OVERLAY =====================
+  const hudVisible = showHud || modal !== "none" || !(snap?.isPlaying ?? true);
+
   return (
     <div
-      className="player-root"
+      className={`player-root ${!hudVisible ? "cursor-hidden" : ""}`}
       onMouseMove={bumpHud}
+      onMouseLeave={() => {
+        hudHoveredRef.current = false;
+        if (modal === "none" && snap?.isPlaying) {
+          scheduleHide(250);
+        }
+      }}
       onWheel={(e) => {
         const delta = e.deltaY < 0 ? 5 : -5;
         const nextVol = Math.min(200, Math.max(0, Math.round((snap?.volume ?? 100) + delta)));
@@ -264,11 +280,11 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         flashToast(`\u00C2m l\u01B0\u1EE3ng: ${nextVol}%`);
       }}
       onDoubleClick={(e) => {
-        if ((e.target as HTMLElement).closest(".player-hud-wrap, .bottom-sheet, button")) return;
+        if ((e.target as HTMLElement).closest(".player-hud-wrap, .bottom-sheet, button, input")) return;
         invoke("win_toggle_fullscreen");
       }}
       onClick={(e) => {
-        if ((e.target as HTMLElement).closest(".player-hud-wrap, .bottom-sheet, button")) return;
+        if ((e.target as HTMLElement).closest(".player-hud-wrap, .bottom-sheet, button, input")) return;
         if (modal !== "none") {
           setModal("none");
         } else {
@@ -277,44 +293,43 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         }
       }}
     >
-      {/* Top Drag Strip for Windowed Mode */}
       <div
         data-tauri-drag-region
-        style={{ position: "absolute", top: 0, left: 0, right: 0, height: 34, zIndex: 10 }}
+        style={{ position: "absolute", top: 0, left: 0, right: 0, height: 32, zIndex: 10 }}
       />
 
       {errorMsg && (
         <div
-          className="optical-glass"
+          className="player-hud-dark"
           style={{
             position: "absolute",
             top: "50%",
             left: "50%",
             transform: "translate(-50%, -50%)",
-            padding: "18px 24px",
-            borderRadius: 18,
-            maxWidth: 460,
+            padding: "16px 22px",
+            borderRadius: 16,
+            maxWidth: 440,
             textAlign: "center",
             zIndex: 50
           }}
         >
           <div style={{ fontWeight: 700, color: "#FF5C8A", marginBottom: 8 }}>{"Kh\u00F4ng th\u1EC3 ph\u00E1t video"}</div>
-          <div style={{ fontSize: 13, color: "#fff", marginBottom: 14 }}>{errorMsg}</div>
+          <div style={{ fontSize: 13, color: "#fff", marginBottom: 12 }}>{errorMsg}</div>
           <button className="pill-btn active" onClick={handleExit}>{"Quay l\u1EA1i"}</button>
         </div>
       )}
 
       {toast && (
         <div
-          className="optical-glass"
+          className="player-hud-dark"
           style={{
             position: "absolute",
-            top: 26,
+            top: 22,
             left: "50%",
             transform: "translateX(-50%)",
-            padding: "8px 18px",
+            padding: "6px 14px",
             borderRadius: 99,
-            fontSize: 13,
+            fontSize: 12,
             fontWeight: 700,
             color: "#fff",
             zIndex: 45
@@ -324,125 +339,138 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         </div>
       )}
 
-      {/* Main Bottom Control Bar */}
+      {/* Compact Centered Bottom Control Bar */}
       {modal === "none" && (
         <div
-          className={`player-hud-wrap ${themeEngine === "cinema_showcase" ? "cinema-hud" : "optical-glass"} ${showHud ? "" : "hidden"}`}
+          className={`player-hud-wrap ${themeEngine === "cinema_showcase" ? "cinema-hud" : "player-hud-dark"} ${hudVisible ? "" : "hidden"}`}
+          onMouseEnter={() => {
+            hudHoveredRef.current = true;
+            if (hideTimer.current) window.clearTimeout(hideTimer.current);
+          }}
+          onMouseLeave={() => {
+            hudHoveredRef.current = false;
+            scheduleHide(800);
+          }}
         >
-          {/* Row 1: Back + Title + PiP + Fullscreen */}
-          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
-            <button className="icon-btn" onClick={handleExit} title="Quay l\u1EA1i">
-              <ArrowLeft size={16} />
-            </button>
-            <div style={{ flex: 1, fontWeight: 600, fontSize: 14, color: "#fff", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-              {title}
-            </div>
-            {snap && snap.videoWidth > 0 && (
-              <span className="badge mono">{`${snap.videoWidth}x${snap.videoHeight}`}</span>
-            )}
-            <button
-              className="icon-btn"
-              title="Mini Player (PiP)"
-              onClick={() => invoke("mpv_set_mini_player", { enable: true })}
-            >
-              <PictureInPicture2 size={16} />
-            </button>
-            <button
-              className="icon-btn"
-              title="To\u00E0n m\u00E0n h\u00ECnh (F)"
-              onClick={() => invoke("win_toggle_fullscreen")}
-            >
-              <Maximize size={16} />
-            </button>
-          </div>
-
-          {/* Row 2: SeekBar */}
-          <SeekBar
-            positionSec={snap?.positionSec ?? 0}
-            durationSec={snap?.durationSec ?? 1}
-            themeEngine={themeEngine}
-            onSeek={(sec) => invoke("mpv_seek_absolute", { sec })}
-          />
-
-          {/* Row 3: Left (Speed & Volume) | Center (Prev / Play / Next) | Right (Studio & Tools) */}
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 10, gap: 12 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <button
-                className={`pill-btn ${(snap?.speed ?? 1) !== 1 ? "active" : ""}`}
-                onClick={() => {
-                  const speeds = [0.5, 0.75, 1, 1.25, 1.5, 2];
-                  const cur = snap?.speed ?? 1;
-                  const idx = speeds.findIndex(v => Math.abs(v - cur) < 0.05);
-                  const next = speeds[(idx + 1) % speeds.length];
-                  invoke("mpv_set_speed", { speed: next });
-                  flashToast(`T\u1ED1c \u0111\u1ED9: ${next}x`);
-                }}
-              >
-                {`${(snap?.speed ?? 1).toFixed(2).replace(/\.00$/, "")}x`}
+          <div className="cinema-hud-inner">
+            {/* Slim Top Line: Back + Title + Res + PiP + Fullscreen */}
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
+              <button className="icon-btn" style={{ width: 28, height: 28 }} onClick={handleExit} title="Quay l\u1EA1i">
+                <ArrowLeft size={14} />
               </button>
-
-              <div style={{ display: "flex", alignItems: "center", gap: 6, color: "#fff" }}>
-                <Volume2 size={16} />
-                <input
-                  type="range"
-                  min={0}
-                  max={200}
-                  value={Math.round(snap?.volume ?? 100)}
-                  onChange={(e) => invoke("mpv_set_volume", { volume: Number(e.target.value) })}
-                  style={{ width: 76, accentColor: "var(--accent)" }}
-                />
-                <span className="mono" style={{ fontSize: 11.5, minWidth: 34 }}>{`${Math.round(snap?.volume ?? 100)}%`}</span>
+              <div style={{ flex: 1, fontWeight: 600, fontSize: 12.5, color: "#FFFFFF", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                {title}
               </div>
-            </div>
-
-            <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
+              {snap && snap.videoWidth > 0 && (
+                <span className="badge mono" style={{ fontSize: 10 }}>{`${snap.videoWidth}x${snap.videoHeight}`}</span>
+              )}
               <button
                 className="icon-btn"
-                disabled={hasPlaylist && !hasPrev}
-                style={{ width: 40, height: 40, opacity: hasPlaylist && !hasPrev ? 0.35 : 1 }}
-                onClick={() => {
-                  if (hasPlaylist) {
-                    if (hasPrev) onSwitchIndex(currentIndex - 1);
-                  } else {
-                    invoke("mpv_seek_relative", { deltaSec: -10 });
-                  }
-                }}
+                style={{ width: 28, height: 28 }}
+                title="Mini Player (M)"
+                onClick={() => invoke("mpv_set_mini_player", { enable: true })}
               >
-                {hasPlaylist ? <SkipBack size={18} /> : <RotateCcw size={18} />}
+                <PictureInPicture2 size={14} />
               </button>
-
-              <button
-                className="icon-btn active"
-                style={{ width: 50, height: 50 }}
-                onClick={() => invoke("mpv_toggle_pause")}
-              >
-                {snap?.isPlaying ? <Pause size={24} /> : <Play size={24} />}
-              </button>
-
               <button
                 className="icon-btn"
-                disabled={hasPlaylist && !hasNext}
-                style={{ width: 40, height: 40, opacity: hasPlaylist && !hasNext ? 0.35 : 1 }}
-                onClick={() => {
-                  if (hasPlaylist) {
-                    if (hasNext) onSwitchIndex(currentIndex + 1);
-                  } else {
-                    invoke("mpv_seek_relative", { deltaSec: 10 });
-                  }
-                }}
+                style={{ width: 28, height: 28 }}
+                title="To\u00E0n m\u00E0n h\u00ECnh (F)"
+                onClick={() => invoke("win_toggle_fullscreen")}
               >
-                {hasPlaylist ? <SkipForward size={18} /> : <RotateCw size={18} />}
+                <Maximize size={14} />
               </button>
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <button className="pill-btn" onClick={() => setModal("studio")}>
-                <Sparkles size={14} />
-                <span>{"Studio"}</span>
-              </button>
-              <button className="icon-btn" style={{ width: 38, height: 38 }} onClick={() => setModal("tools")} title="Ti\u1EC7n \u00EDch & Ph\u1EE5 \u0111\u1EC1">
-                <Sliders size={16} />
-              </button>
+            {/* Inline SeekBar */}
+            <SeekBar
+              positionSec={snap?.positionSec ?? 0}
+              durationSec={snap?.durationSec ?? 1}
+              themeEngine={themeEngine}
+              onSeek={(sec) => invoke("mpv_seek_absolute", { sec })}
+            />
+
+            {/* Compact Control Row */}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 6, gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                <button
+                  className={`pill-btn ${(snap?.speed ?? 1) !== 1 ? "active" : ""}`}
+                  style={{ height: 28, padding: "0 10px", fontSize: 11.5 }}
+                  onClick={() => {
+                    const speeds = [0.5, 0.75, 1, 1.25, 1.5, 2];
+                    const cur = snap?.speed ?? 1;
+                    const idx = speeds.findIndex(v => Math.abs(v - cur) < 0.05);
+                    const next = speeds[(idx + 1) % speeds.length];
+                    invoke("mpv_set_speed", { speed: next });
+                    flashToast(`T\u1ED1c \u0111\u1ED9: ${next}x`);
+                  }}
+                >
+                  {`${(snap?.speed ?? 1).toFixed(2).replace(/\.00$/, "")}x`}
+                </button>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 5, color: "#fff" }}>
+                  <Volume2 size={14} />
+                  <input
+                    type="range"
+                    min={0}
+                    max={200}
+                    value={Math.round(snap?.volume ?? 100)}
+                    onChange={(e) => invoke("mpv_set_volume", { volume: Number(e.target.value) })}
+                    style={{ width: 64, accentColor: "var(--accent)" }}
+                  />
+                  <span className="mono" style={{ fontSize: 11, minWidth: 32 }}>{`${Math.round(snap?.volume ?? 100)}%`}</span>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <button
+                  className="icon-btn"
+                  disabled={hasPlaylist && !hasPrev}
+                  style={{ width: 30, height: 30, opacity: hasPlaylist && !hasPrev ? 0.35 : 1 }}
+                  onClick={() => {
+                    if (hasPlaylist) {
+                      if (hasPrev) onSwitchIndex(currentIndex - 1);
+                    } else {
+                      invoke("mpv_seek_relative", { deltaSec: -10 });
+                    }
+                  }}
+                >
+                  {hasPlaylist ? <SkipBack size={15} /> : <RotateCcw size={15} />}
+                </button>
+
+                <button
+                  className="icon-btn active"
+                  style={{ width: 38, height: 38 }}
+                  onClick={() => invoke("mpv_toggle_pause")}
+                >
+                  {snap?.isPlaying ? <Pause size={18} /> : <Play size={18} />}
+                </button>
+
+                <button
+                  className="icon-btn"
+                  disabled={hasPlaylist && !hasNext}
+                  style={{ width: 30, height: 30, opacity: hasPlaylist && !hasNext ? 0.35 : 1 }}
+                  onClick={() => {
+                    if (hasPlaylist) {
+                      if (hasNext) onSwitchIndex(currentIndex + 1);
+                    } else {
+                      invoke("mpv_seek_relative", { deltaSec: 10 });
+                    }
+                  }}
+                >
+                  {hasPlaylist ? <SkipForward size={15} /> : <RotateCw size={15} />}
+                </button>
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <button className="pill-btn" style={{ height: 28, padding: "0 10px", fontSize: 11.5 }} onClick={() => setModal("studio")}>
+                  <Sparkles size={13} />
+                  <span>{"Studio"}</span>
+                </button>
+                <button className="icon-btn" style={{ width: 30, height: 30 }} onClick={() => setModal("tools")} title="Ti\u1EC7n \u00EDch & Ph\u1EE5 \u0111\u1EC1">
+                  <Sliders size={14} />
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -450,47 +478,49 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
 
       {/* Pro Studio Bottom Sheet */}
       {modal === "studio" && (
-        <div className="bottom-sheet optical-glass">
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, color: "#fff" }}>
-              <Sparkles size={16} color="var(--accent)" />
+        <div className="bottom-sheet player-hud-dark">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 13.5 }}>
+              <Sparkles size={15} color="var(--accent)" />
               <span>{"Pro Studio"}</span>
             </div>
-            <button className="icon-btn" onClick={() => setModal("none")}><X size={15} /></button>
+            <button className="icon-btn" style={{ width: 28, height: 28 }} onClick={() => setModal("none")}><X size={14} /></button>
           </div>
 
-          <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
-            <button className={`pill-btn ${studioTab === "video" ? "active" : ""}`} style={{ flex: 1, justifyContent: "center" }} onClick={() => setStudioTab("video")}>
+          <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+            <button className={`pill-btn ${studioTab === "video" ? "active" : ""}`} style={{ flex: 1, justifyContent: "center", height: 30 }} onClick={() => setStudioTab("video")}>
               {"H\u00ECnh \u1EA3nh & A-B"}
             </button>
-            <button className={`pill-btn ${studioTab === "audio" ? "active" : ""}`} style={{ flex: 1, justifyContent: "center" }} onClick={() => setStudioTab("audio")}>
+            <button className={`pill-btn ${studioTab === "audio" ? "active" : ""}`} style={{ flex: 1, justifyContent: "center", height: 30 }} onClick={() => setStudioTab("audio")}>
               {"\u00C2m thanh & EQ"}
             </button>
           </div>
 
           {studioTab === "video" ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 10, color: "#fff" }}>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                <button className={`pill-btn ${snap?.abLoopA !== null ? "active" : ""}`} onClick={() => invoke("mpv_set_ab_loop", { point: "a" })}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                <button className={`pill-btn ${snap?.abLoopA !== null ? "active" : ""}`} style={{ height: 28 }} onClick={() => invoke("mpv_set_ab_loop", { point: "a" })}>
                   {snap?.abLoopA !== null && snap?.abLoopA !== undefined ? `A: ${formatSec(snap.abLoopA)}` : "\u0110\u1EB7t A"}
                 </button>
-                <button className={`pill-btn ${snap?.abLoopB !== null ? "active" : ""}`} onClick={() => invoke("mpv_set_ab_loop", { point: "b" })}>
+                <button className={`pill-btn ${snap?.abLoopB !== null ? "active" : ""}`} style={{ height: 28 }} onClick={() => invoke("mpv_set_ab_loop", { point: "b" })}>
                   {snap?.abLoopB !== null && snap?.abLoopB !== undefined ? `B: ${formatSec(snap.abLoopB)}` : "\u0110\u1EB7t B"}
                 </button>
                 {(snap?.abLoopA !== null || snap?.abLoopB !== null) && (
-                  <button className="pill-btn" onClick={() => invoke("mpv_set_ab_loop", { point: "clear" })}>{"X\u00F3a A-B"}</button>
+                  <button className="pill-btn" style={{ height: 28 }} onClick={() => invoke("mpv_set_ab_loop", { point: "clear" })}>{"X\u00F3a A-B"}</button>
                 )}
-                <button className="pill-btn" onClick={() => invoke("mpv_frame_step", { forward: false })}>{"-1 Frame"}</button>
-                <button className="pill-btn" onClick={() => invoke("mpv_frame_step", { forward: true })}>{"+1 Frame"}</button>
+                <button className="pill-btn" style={{ height: 28 }} onClick={() => invoke("mpv_frame_step", { forward: false })}>{"-1 Frame"}</button>
+                <button className="pill-btn" style={{ height: 28 }} onClick={() => invoke("mpv_frame_step", { forward: true })}>{"+1 Frame"}</button>
                 <button
                   className={`pill-btn ${snap?.mirror ? "active" : ""}`}
+                  style={{ height: 28 }}
                   onClick={() => applyVideoFilters({ mirror: !(snap?.mirror ?? false) })}
                 >
-                  <FlipHorizontal2 size={14} />
+                  <FlipHorizontal2 size={13} />
                   <span>{"L\u1EADt g\u01B0\u01A1ng"}</span>
                 </button>
                 <button
                   className="pill-btn"
+                  style={{ height: 28 }}
                   onClick={() => applyVideoFilters({ saturation: 0, contrast: 0, brightness: 0, zoomPercent: 100, mirror: false })}
                 >
                   {"M\u1EB7c \u0111\u1ECBnh"}
@@ -503,8 +533,8 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                 { label: "\u0110\u1ED9 s\u00E1ng", min: -100, max: 100, val: snap?.brightness ?? 0, key: "brightness" as const },
                 { label: "Ph\u00F3ng to (%)", min: 100, max: 400, val: snap?.zoomPercent ?? 100, key: "zoomPercent" as const }
               ].map((row) => (
-                <div key={row.key} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12.5 }}>
-                  <span style={{ width: 96 }}>{row.label}</span>
+                <div key={row.key} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12 }}>
+                  <span style={{ width: 88 }}>{row.label}</span>
                   <input
                     type="range"
                     min={row.min}
@@ -513,15 +543,15 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                     onChange={(e) => applyVideoFilters({ [row.key]: Number(e.target.value) })}
                     style={{ flex: 1, accentColor: "var(--accent)" }}
                   />
-                  <span className="mono" style={{ width: 42, textAlign: "right", color: "var(--accent)" }}>{row.val}</span>
+                  <span className="mono" style={{ width: 38, textAlign: "right", color: "var(--accent)" }}>{row.val}</span>
                 </div>
               ))}
             </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 10, color: "#fff" }}>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                 {EQ_PRESETS.map((p) => (
-                  <button key={p.name} className="pill-btn" onClick={() => invoke("mpv_set_eq_bands", { bands: p.bands })}>
+                  <button key={p.name} className="pill-btn" style={{ height: 28 }} onClick={() => invoke("mpv_set_eq_bands", { bands: p.bands })}>
                     {p.name}
                   </button>
                 ))}
@@ -529,8 +559,8 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               {EQ_LABELS.map((lbl, idx) => {
                 const val = snap?.eqBands?.[idx] ?? 0;
                 return (
-                  <div key={lbl} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12.5 }}>
-                    <span className="mono" style={{ width: 52 }}>{lbl}</span>
+                  <div key={lbl} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12 }}>
+                    <span className="mono" style={{ width: 46 }}>{lbl}</span>
                     <input
                       type="range"
                       min={-12}
@@ -544,7 +574,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                       }}
                       style={{ flex: 1, accentColor: "var(--accent)" }}
                     />
-                    <span className="mono" style={{ width: 44, textAlign: "right", color: "var(--accent)" }}>{`${val >= 0 ? "+" : ""}${val}dB`}</span>
+                    <span className="mono" style={{ width: 40, textAlign: "right", color: "var(--accent)" }}>{`${val >= 0 ? "+" : ""}${val}dB`}</span>
                   </div>
                 );
               })}
@@ -555,18 +585,19 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
 
       {/* Tools & Subtitles Bottom Sheet */}
       {modal === "tools" && (
-        <div className="bottom-sheet optical-glass">
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, color: "#fff" }}>
-              <Sliders size={16} color="var(--accent)" />
+        <div className="bottom-sheet player-hud-dark">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 13.5 }}>
+              <Sliders size={15} color="var(--accent)" />
               <span>{"Ti\u1EC7n \u00EDch & Ph\u1EE5 \u0111\u1EC1"}</span>
             </div>
-            <button className="icon-btn" onClick={() => setModal("none")}><X size={15} /></button>
+            <button className="icon-btn" style={{ width: 28, height: 28 }} onClick={() => setModal("none")}><X size={14} /></button>
           </div>
 
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
             <button
               className="pill-btn"
+              style={{ height: 30 }}
               onClick={async () => {
                 setModal("none");
                 try {
@@ -577,25 +608,27 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                 }
               }}
             >
-              <Camera size={14} />
+              <Camera size={13} />
               <span>{"Ch\u1EE5p khung h\u00ECnh"}</span>
             </button>
 
             <button
               className="pill-btn"
+              style={{ height: 30 }}
               onClick={() => {
                 setModal("none");
                 invoke("mpv_set_mini_player", { enable: true });
               }}
             >
-              <Minimize2 size={14} />
-              <span>{"Mini Player (PiP)"}</span>
+              <Minimize2 size={13} />
+              <span>{"Mini Player"}</span>
             </button>
 
             {(["fit", "zoom", "fill"] as const).map((m) => (
               <button
                 key={m}
                 className={`pill-btn ${(snap?.aspectMode ?? "fit") === m ? "active" : ""}`}
+                style={{ height: 30 }}
                 onClick={() => applyVideoFilters({ aspectMode: m })}
               >
                 {m === "fit" ? "V\u1EEBa khung" : m === "zoom" ? "C\u1EAFt tr\u00E0n" : "K\u00E9o gi\u00E3n"}
@@ -603,9 +636,10 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             ))}
           </div>
 
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
             <button
               className={`pill-btn ${snap?.subVisible ? "active" : ""}`}
+              style={{ height: 30 }}
               onClick={() =>
                 invoke("mpv_set_subtitle_style", {
                   visible: !(snap?.subVisible ?? true),
@@ -614,12 +648,13 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                 })
               }
             >
-              <Subtitles size={14} />
+              <Subtitles size={13} />
               <span>{snap?.subVisible ? "Ph\u1EE5 \u0111\u1EC1: B\u1EACT" : "Ph\u1EE5 \u0111\u1EC1: T\u1EAET"}</span>
             </button>
 
             <button
               className="pill-btn"
+              style={{ height: 30 }}
               onClick={async () => {
                 const subPath = await invoke<string | null>("pick_subtitle_file");
                 if (subPath) {
@@ -632,7 +667,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             </button>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12.5, color: "#fff" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 12 }}>
             <span>{"C\u1EE1 & M\u00E0u:"}</span>
             {[
               { lbl: "Nh\u1ECF", val: 0.75 },
@@ -642,6 +677,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               <button
                 key={sz.lbl}
                 className={`pill-btn ${Math.abs((snap?.subScale ?? 1) - sz.val) < 0.05 ? "active" : ""}`}
+                style={{ height: 28 }}
                 onClick={() => invoke("mpv_set_subtitle_style", { visible: true, scale: sz.val, color: snap?.subColor ?? "#FFFFFF" })}
               >
                 {sz.lbl}
@@ -655,7 +691,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               <button
                 key={c.col}
                 className={`pill-btn ${(snap?.subColor ?? "#FFFFFF") === c.col ? "active" : ""}`}
-                style={{ color: (snap?.subColor ?? "#FFFFFF") === c.col ? "#fff" : c.col }}
+                style={{ height: 28, color: (snap?.subColor ?? "#FFFFFF") === c.col ? "#fff" : c.col }}
                 onClick={() => invoke("mpv_set_subtitle_style", { visible: true, scale: snap?.subScale ?? 1.0, color: c.col })}
               >
                 {c.lbl}

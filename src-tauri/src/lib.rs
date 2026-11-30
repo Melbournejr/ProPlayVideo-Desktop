@@ -24,6 +24,16 @@ fn save_state(state: AppPersistedState) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn get_video_thumbnail(path: String, modified_ms: u64) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        library::thumbnail::get_or_create_thumbnail_data_url(&path, modified_ms)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
 fn scan_library(custom_folders: Vec<String>) -> LibraryScanResult {
     scan_local_videos(&custom_folders)
 }
@@ -191,6 +201,7 @@ pub fn run() {
             load_state,
             save_state,
             scan_library,
+            get_video_thumbnail,
             pick_video_file,
             pick_subtitle_file,
             pick_folder,

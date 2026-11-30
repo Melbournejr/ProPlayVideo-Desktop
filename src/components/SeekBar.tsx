@@ -56,39 +56,47 @@ export const SeekBar: React.FC<SeekBarProps> = ({ positionSec, durationSec, them
   const isAmoled = themeEngine === "pure_amoled";
 
   return (
-    <div style={{ width: "100%" }}>
+    <div style={{ width: "100%", display: "flex", alignItems: "center", gap: 10 }}>
+      <span
+        className={isPro ? "mono" : ""}
+        style={{ fontSize: 11, fontWeight: 600, minWidth: 38, color: dragging ? "var(--accent)" : "#FFFFFF" }}
+      >
+        {formatSec(shownSec)}
+      </span>
+
       <div
         ref={barRef}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         style={{
+          flex: 1,
           position: "relative",
-          height: 26,
+          height: 20,
           display: "flex",
           alignItems: "center",
           cursor: "pointer"
         }}
       >
         {isPro ? (
-          <div style={{ width: "100%", height: 14, position: "relative", display: "flex", alignItems: "center" }}>
+          <div style={{ width: "100%", height: 12, position: "relative", display: "flex", alignItems: "center" }}>
             <div
               style={{
                 position: "absolute",
                 inset: 0,
-                backgroundImage: "repeating-linear-gradient(90deg, rgba(255,255,255,0.28) 0px, rgba(255,255,255,0.28) 1px, transparent 1px, transparent 16px)",
+                backgroundImage: "repeating-linear-gradient(90deg, rgba(255,255,255,0.28) 0px, rgba(255,255,255,0.28) 1px, transparent 1px, transparent 14px)",
                 opacity: 0.75
               }}
             />
-            <div style={{ width: "100%", height: 3, background: "rgba(255,255,255,0.18)" }}>
+            <div style={{ width: "100%", height: 2.5, background: "rgba(255,255,255,0.22)" }}>
               <div style={{ width: `${frac * 100}%`, height: "100%", background: "var(--accent)" }} />
             </div>
             <div
               style={{
                 position: "absolute",
-                left: `calc(${frac * 100}% - 2px)`,
-                width: 4,
-                height: 16,
+                left: `calc(${frac * 100}% - 1.5px)`,
+                width: 3,
+                height: 13,
                 background: "#fff"
               }}
             />
@@ -97,9 +105,9 @@ export const SeekBar: React.FC<SeekBarProps> = ({ positionSec, durationSec, them
           <div
             style={{
               width: "100%",
-              height: isCinema ? (dragging ? 6 : 3.5) : isAmoled ? 2.5 : dragging ? 8 : 5,
+              height: isCinema ? (dragging ? 5 : 3) : isAmoled ? 2 : dragging ? 6 : 4,
               borderRadius: isAmoled ? 0 : 99,
-              background: "rgba(255,255,255,0.20)",
+              background: "rgba(255,255,255,0.24)",
               position: "relative",
               transition: "height 0.12s ease"
             }}
@@ -120,29 +128,23 @@ export const SeekBar: React.FC<SeekBarProps> = ({ positionSec, durationSec, them
                 top: "50%",
                 left: `${frac * 100}%`,
                 transform: "translate(-50%, -50%)",
-                width: isAmoled ? 10 : dragging ? 15 : 12,
-                height: isAmoled ? 10 : dragging ? 15 : 12,
+                width: isAmoled ? 9 : dragging ? 13 : 10,
+                height: isAmoled ? 9 : dragging ? 13 : 10,
                 borderRadius: isAmoled ? 1 : "50%",
                 background: isCinema ? "var(--accent)" : "#ffffff",
-                boxShadow: isAmoled ? "none" : "0 0 10px rgba(0,0,0,0.55)"
+                boxShadow: isAmoled ? "none" : "0 0 8px rgba(0,0,0,0.55)"
               }}
             />
           </div>
         )}
       </div>
-      <div
+
+      <span
         className={isPro ? "mono" : ""}
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          fontSize: 11.5,
-          color: "rgba(255,255,255,0.82)",
-          marginTop: 2
-        }}
+        style={{ fontSize: 11, minWidth: 38, textAlign: "right", color: "rgba(255,255,255,0.78)" }}
       >
-        <span style={{ color: dragging ? "var(--accent)" : "#fff", fontWeight: 600 }}>{formatSec(shownSec)}</span>
-        <span>{formatSec(durationSec)}</span>
-      </div>
+        {formatSec(durationSec)}
+      </span>
     </div>
   );
 };

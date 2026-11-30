@@ -1,6 +1,6 @@
 [package]
 name = "proplay-video-desktop"
-version = "1.0.0"
+version = "1.0.2"
 description = "Video Player Pro Desktop (Rust + Tauri v2 + libmpv D3D11)"
 authors = ["Melbournejr"]
 edition = "2021"
@@ -21,3 +21,5 @@ walkdir = "2"
 rfd = "0.15"
 directories = "5"
 raw-window-handle = "0.6"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

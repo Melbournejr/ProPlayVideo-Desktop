@@ -29,6 +29,9 @@ pub struct DesktopFolderSummary {
     pub path: String,
     pub count: usize,
     pub total_size: u64,
+    pub preview_path: String,
+    pub preview_modified_ms: u64,
+    pub latest_modified_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,26 +50,49 @@ pub struct WatchProgressEntry {
     pub updated_at_ms: u64,
 }
 
+fn default_theme_engine() -> String { "liquid_glass".to_string() }
+fn default_sub_variant() -> String { "cinema_netflix".to_string() }
+fn default_glass_accent() -> String { "apple_ice".to_string() }
+fn default_view_mode() -> String { "grid".to_string() }
+fn default_folder_sort() -> String { "name_asc".to_string() }
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPersistedState {
+    #[serde(default = "default_theme_engine")]
     pub theme_engine: String,
+    #[serde(default = "default_sub_variant")]
     pub sub_variant: String,
+    #[serde(default = "default_glass_accent")]
     pub glass_accent: String,
+    #[serde(default)]
     pub light_mode: bool,
+    #[serde(default = "default_view_mode")]
+    pub folder_view_mode: String,
+    #[serde(default = "default_folder_sort")]
+    pub folder_sort: String,
+    #[serde(default = "default_view_mode")]
+    pub video_view_mode: String,
+    #[serde(default)]
     pub custom_folders: Vec<String>,
+    #[serde(default)]
     pub positions: HashMap<String, WatchProgressEntry>,
+    #[serde(default)]
     pub watch_later: Vec<String>,
+    #[serde(default)]
     pub history: Vec<String>,
 }
 
 impl AppPersistedState {
     pub fn default_state() -> Self {
         Self {
-            theme_engine: "liquid_glass".to_string(),
-            sub_variant: "cinema_netflix".to_string(),
-            glass_accent: "apple_ice".to_string(),
+            theme_engine: default_theme_engine(),
+            sub_variant: default_sub_variant(),
+            glass_accent: default_glass_accent(),
             light_mode: false,
+            folder_view_mode: default_view_mode(),
+            folder_sort: default_folder_sort(),
+            video_view_mode: default_view_mode(),
             custom_folders: Vec::new(),
             positions: HashMap::new(),
             watch_later: Vec::new(),
@@ -89,12 +115,11 @@ pub fn load_persisted_state() -> AppPersistedState {
     let file = app_data_dir().join("desktop_state.json");
     if let Ok(text) = std::fs::read_to_string(&file) {
         if let Ok(mut parsed) = serde_json::from_str::<AppPersistedState>(&text) {
-            if parsed.theme_engine.is_empty() {
-                parsed.theme_engine = "liquid_glass".to_string();
-            }
-            if parsed.glass_accent.is_empty() {
-                parsed.glass_accent = "apple_ice".to_string();
-            }
+            if parsed.theme_engine.is_empty() { parsed.theme_engine = default_theme_engine(); }
+            if parsed.glass_accent.is_empty() { parsed.glass_accent = default_glass_accent(); }
+            if parsed.folder_view_mode.is_empty() { parsed.folder_view_mode = default_view_mode(); }
+            if parsed.folder_sort.is_empty() { parsed.folder_sort = default_folder_sort(); }
+            if parsed.video_view_mode.is_empty() { parsed.video_view_mode = default_view_mode(); }
             return parsed;
         }
     }
@@ -110,12 +135,8 @@ pub fn save_persisted_state(state: &AppPersistedState) -> Result<(), String> {
 pub fn scan_local_videos(custom_folders: &[String]) -> LibraryScanResult {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(user_dirs) = UserDirs::new() {
-        if let Some(v) = user_dirs.video_dir() {
-            roots.push(v.to_path_buf());
-        }
-        if let Some(d) = user_dirs.download_dir() {
-            roots.push(d.to_path_buf());
-        }
+        if let Some(v) = user_dirs.video_dir() { roots.push(v.to_path_buf()); }
+        if let Some(d) = user_dirs.download_dir() { roots.push(d.to_path_buf()); }
     }
     for cf in custom_folders {
         let p = PathBuf::from(cf);
@@ -128,27 +149,19 @@ pub fn scan_local_videos(custom_folders: &[String]) -> LibraryScanResult {
     let mut videos: Vec<DesktopVideoItem> = Vec::new();
 
     for root in &roots {
-        if !root.exists() {
-            continue;
-        }
+        if !root.exists() { continue; }
         for entry in WalkDir::new(root).max_depth(4).into_iter().filter_map(|e| e.ok()) {
             let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
+            if !path.is_file() { continue; }
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_lowercase())
                 .unwrap_or_default();
-            if !VIDEO_EXTS.contains(&ext.as_str()) {
-                continue;
-            }
+            if !VIDEO_EXTS.contains(&ext.as_str()) { continue; }
+
             let path_str = path.to_string_lossy().to_string();
-            let norm_key = path_str.to_lowercase();
-            if !seen_paths.insert(norm_key) {
-                continue;
-            }
+            if !seen_paths.insert(path_str.to_lowercase()) { continue; }
 
             let meta = match entry.metadata() {
                 Ok(m) => m,
@@ -161,17 +174,9 @@ pub fn scan_local_videos(custom_folders: &[String]) -> LibraryScanResult {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
 
-            let display_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Video")
-                .to_string();
+            let display_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Video").to_string();
             let parent = path.parent().unwrap_or_else(|| Path::new(""));
-            let folder = parent
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Videos")
-                .to_string();
+            let folder = parent.file_name().and_then(|n| n.to_str()).unwrap_or("Videos").to_string();
             let folder_path = parent.to_string_lossy().to_string();
 
             videos.push(DesktopVideoItem {
@@ -196,9 +201,17 @@ pub fn scan_local_videos(custom_folders: &[String]) -> LibraryScanResult {
             path: v.folder_path.clone(),
             count: 0,
             total_size: 0,
+            preview_path: v.path.clone(),
+            preview_modified_ms: v.modified_ms,
+            latest_modified_ms: v.modified_ms,
         });
         entry.count += 1;
         entry.total_size += v.size;
+        if v.modified_ms > entry.latest_modified_ms {
+            entry.latest_modified_ms = v.modified_ms;
+            entry.preview_path = v.path.clone();
+            entry.preview_modified_ms = v.modified_ms;
+        }
     }
 
     let mut folders: Vec<DesktopFolderSummary> = folder_map.into_values().collect();

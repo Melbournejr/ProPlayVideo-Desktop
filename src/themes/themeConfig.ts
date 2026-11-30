@@ -59,13 +59,13 @@ export const GLASS_ACCENTS: AccentPreset[] = [
 ];
 
 export const SUB_VARIANTS: SubVariantPreset[] = [
-  { id: "cinema_netflix", engineId: "cinema_showcase", name: "R\u1EA1p \u0110\u1ECF Netflix", primary: "#E50914", bgTop: "#140708", bgBottom: "#080506", cardBg: "#1A1113" },
-  { id: "cinema_imax", engineId: "cinema_showcase", name: "Ph\u00F2ng Chi\u1EBFu IMAX Gold", primary: "#FFC107", bgTop: "#080E18", bgBottom: "#05080F", cardBg: "#121C2E" },
-  { id: "cinema_velvet", engineId: "cinema_showcase", name: "Nhung T\u00EDm VIP", primary: "#E879F9", bgTop: "#120818", bgBottom: "#09040D", cardBg: "#221230" },
+  { id: "cinema_netflix", engineId: "cinema_showcase", name: "R\u1EA1p \u0110\u1ECF Netflix", primary: "#E50914", bgTop: "#140708", bgBottom: "#080506", cardBg: "#1D1316" },
+  { id: "cinema_imax", engineId: "cinema_showcase", name: "Ph\u00F2ng Chi\u1EBFu IMAX Gold", primary: "#FFC107", bgTop: "#09101D", bgBottom: "#05080F", cardBg: "#142036" },
+  { id: "cinema_velvet", engineId: "cinema_showcase", name: "Nhung T\u00EDm VIP", primary: "#E879F9", bgTop: "#140A1C", bgBottom: "#09040D", cardBg: "#251434" },
 
-  { id: "pro_gold", engineId: "pro_monitor", name: "V\u00E0ng \u0110\u1ED3ng Signature", primary: "#D4AF37", bgTop: "#131316", bgBottom: "#0B0B0D", cardBg: "#212228" },
-  { id: "pro_titanium", engineId: "pro_monitor", name: "X\u00E1m Titan Phay X\u01B0\u1EDBc", primary: "#38BDF8", bgTop: "#111418", bgBottom: "#090B0E", cardBg: "#1F252C" },
-  { id: "pro_copper", engineId: "pro_monitor", name: "\u0110\u1ED3ng \u0110\u1ECF & Carbon", primary: "#FF7043", bgTop: "#14100E", bgBottom: "#0A0807", cardBg: "#241D1A" },
+  { id: "pro_gold", engineId: "pro_monitor", name: "V\u00E0ng \u0110\u1ED3ng Signature", primary: "#D4AF37", bgTop: "#141418", bgBottom: "#0B0B0E", cardBg: "#22242B" },
+  { id: "pro_titanium", engineId: "pro_monitor", name: "X\u00E1m Titan Phay X\u01B0\u1EDBc", primary: "#38BDF8", bgTop: "#12161B", bgBottom: "#090B0E", cardBg: "#202730" },
+  { id: "pro_copper", engineId: "pro_monitor", name: "\u0110\u1ED3ng \u0110\u1ECF & Carbon", primary: "#FF7043", bgTop: "#16110F", bgBottom: "#0A0807", cardBg: "#261F1C" },
 
   { id: "amoled_crimson", engineId: "pure_amoled", name: "Nothing Red", primary: "#FF2E4C", bgTop: "#000000", bgBottom: "#000000", cardBg: "#000000" },
   { id: "amoled_white", engineId: "pure_amoled", name: "Swiss Mono White", primary: "#FFFFFF", bgTop: "#000000", bgBottom: "#000000", cardBg: "#000000" },
@@ -81,29 +81,31 @@ export function resolveThemeCssVars(engine: ThemeEngineId, subVariantId: string,
         "--accent-2": acc.secondary,
         "--bg-top": "#F3F6FA",
         "--bg-bottom": "#E2E8F0",
-        "--card-bg": "rgba(255, 255, 255, 0.88)",
-        "--card-border": "rgba(15, 23, 42, 0.10)",
+        "--card-bg": "rgba(255, 255, 255, 0.90)",
+        "--card-border": "rgba(15, 23, 42, 0.11)",
         "--text-primary": "#0F172A",
         "--text-secondary": "#475569",
-        "--radius-card": "20px",
+        "--radius-card": "18px",
         "--radius-btn": "999px",
-        "--glass-bg": "rgba(255, 255, 255, 0.78)",
-        "--glass-rim": "rgba(15, 23, 42, 0.14)"
+        "--glass-bg": "rgba(255, 255, 255, 0.82)",
+        "--glass-rim": "rgba(15, 23, 42, 0.14)",
+        "--thumb-bg": "#CBD5E1"
       };
     }
     return {
       "--accent": acc.primary,
       "--accent-2": acc.secondary,
-      "--bg-top": "#070A10",
+      "--bg-top": "#080C14",
       "--bg-bottom": "#05070C",
-      "--card-bg": "rgba(18, 23, 34, 0.86)",
-      "--card-border": "rgba(255, 255, 255, 0.09)",
+      "--card-bg": "rgba(20, 27, 40, 0.92)",
+      "--card-border": "rgba(255, 255, 255, 0.12)",
       "--text-primary": "#F8FAFC",
-      "--text-secondary": "#94A3B8",
-      "--radius-card": "20px",
+      "--text-secondary": "#B8C5D6",
+      "--radius-card": "18px",
       "--radius-btn": "999px",
-      "--glass-bg": "rgba(20, 28, 42, 0.56)",
-      "--glass-rim": "rgba(255, 255, 255, 0.34)"
+      "--glass-bg": "rgba(22, 30, 46, 0.72)",
+      "--glass-rim": "rgba(255, 255, 255, 0.28)",
+      "--thumb-bg": "#0F172A"
     };
   }
 
@@ -119,12 +121,13 @@ export function resolveThemeCssVars(engine: ThemeEngineId, subVariantId: string,
     "--bg-top": sub.bgTop,
     "--bg-bottom": sub.bgBottom,
     "--card-bg": isAmoled ? "#000000" : sub.cardBg,
-    "--card-border": isPro ? `${sub.primary}66` : isAmoled ? "rgba(255,255,255,0.12)" : "rgba(255,255,255,0.09)",
+    "--card-border": isPro ? `${sub.primary}77` : isAmoled ? "rgba(255,255,255,0.16)" : "rgba(255,255,255,0.12)",
     "--text-primary": "#F8FAFC",
-    "--text-secondary": "#94A3B8",
+    "--text-secondary": "#C2CEDE",
     "--radius-card": isPro ? "6px" : isAmoled ? "0px" : "18px",
     "--radius-btn": isPro ? "6px" : "999px",
-    "--glass-bg": isAmoled ? "rgba(0,0,0,0.92)" : isPro ? "rgba(26,28,34,0.92)" : "rgba(18,14,22,0.68)",
-    "--glass-rim": isPro ? `${sub.primary}88` : "rgba(255,255,255,0.24)"
+    "--glass-bg": isAmoled ? "rgba(0,0,0,0.92)" : isPro ? "rgba(28,31,38,0.94)" : "rgba(20,15,25,0.78)",
+    "--glass-rim": isPro ? `${sub.primary}99` : "rgba(255,255,255,0.24)",
+    "--thumb-bg": "#0B0F17"
   };
 }
