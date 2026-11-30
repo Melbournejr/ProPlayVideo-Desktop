@@ -5,15 +5,21 @@ import {
   Clock,
   CloudDownload,
   Columns2,
+  Copy,
+  Edit3,
+  ExternalLink,
   Film,
   Folder,
+  FolderOpen,
   FolderPlus,
   Globe,
   History,
+  Info,
   LayoutGrid,
   List,
   Maximize2,
   Minus,
+  MoreVertical,
   Palette,
   Play,
   RefreshCw,
@@ -26,11 +32,16 @@ import {
 import {
   AppPersistedState,
   DesktopVideoItem,
+  FileDetails,
   FolderSortMode,
   FolderViewMode,
+  GlobalPlayerPrefs,
   LibraryScanResult,
   OtaCheckResult,
   OtaDownloadStatus,
+  PerVideoPrefs,
+  StreamDownloadTask,
+  StreamEntry,
   ThemeEngineId
 } from "./types";
 import {
@@ -43,17 +54,43 @@ import { PlayerView } from "./components/PlayerView";
 import { formatSec } from "./components/SeekBar";
 import { VideoThumb } from "./components/VideoThumb";
 import { ResizeHandles } from "./components/ResizeHandles";
+import { StreamHub } from "./components/StreamHub";
 
 type MainTab = "library" | "stream" | "settings";
 type LibraryFilter = "folders" | "watch_later" | "history";
+
+const DEFAULT_GLOBAL_PREFS: GlobalPlayerPrefs = {
+  volume: 100,
+  audioDownmixStereo: true,
+  eqBands: [0, 0, 0, 0, 0],
+  subVisible: true,
+  subScale: 1.0,
+  subColor: "#FFFFFF",
+  aspectMode: "fit"
+};
+
+const DEFAULT_PER_VIDEO_PREFS: PerVideoPrefs = {
+  speed: 1.0,
+  audioTrackId: null,
+  externalSubPath: null,
+  saturation: 0,
+  contrast: 0,
+  brightness: 0,
+  mirror: false,
+  zoomPercent: 100
+};
 
 function formatBytes(bytes: number): string {
   const mb = bytes / (1024 * 1024);
   return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`;
 }
 
+function normKey(pathOrUrl: string): string {
+  return /^https?:\/\//i.test(pathOrUrl) ? pathOrUrl : pathOrUrl.toLowerCase();
+}
+
 export const App: React.FC = () => {
-  const [appVersion, setAppVersion] = useState("1.0.2");
+  const [appVersion, setAppVersion] = useState("1.0.3");
   const [state, setState] = useState<AppPersistedState>({
     themeEngine: "liquid_glass",
     subVariant: "cinema_netflix",
@@ -66,7 +103,13 @@ export const App: React.FC = () => {
     customFolders: [],
     positions: {},
     watchLater: [],
-    history: []
+    history: [],
+    globalPrefs: DEFAULT_GLOBAL_PREFS,
+    videoPrefs: {},
+    streamHistory: [],
+    streamHistoryLimit: 500,
+    m3uSources: [],
+    downloadedStreams: {}
   });
   const [library, setLibrary] = useState<LibraryScanResult>({ videos: [], folders: [], scanRoots: [] });
   const [activeTab, setActiveTab] = useState<MainTab>("library");
@@ -74,16 +117,28 @@ export const App: React.FC = () => {
   const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-
-  const [streamUrlInput, setStreamUrlInput] = useState("");
-  const [streamTitleInput, setStreamTitleInput] = useState("");
   const [isMaximized, setIsMaximized] = useState(false);
+
+  // OTA states
   const [otaChecking, setOtaChecking] = useState(false);
   const [otaResult, setOtaResult] = useState<OtaCheckResult | null>(null);
   const [otaStatusText, setOtaStatusText] = useState("");
   const [otaDlStatus, setOtaDlStatus] = useState<OtaDownloadStatus | null>(null);
   const [otaMirror, setOtaMirror] = useState(0);
   const [showOtaAdvanced, setShowOtaAdvanced] = useState(false);
+
+  // Download tasks & completion tracking
+  const [downloadTasks, setDownloadTasks] = useState<StreamDownloadTask[]>([]);
+  const completedTaskIdsRef = useRef<Set<string>>(new Set());
+
+  // File operations modals
+  const [fileMenuVideo, setFileMenuVideo] = useState<DesktopVideoItem | null>(null);
+  const [fileRenameInput, setFileRenameInput] = useState("");
+  const [showRenameBox, setShowRenameBox] = useState(false);
+  const [fileDetails, setFileDetails] = useState<FileDetails | null>(null);
+  const [newSubFolderOpen, setNewSubFolderOpen] = useState(false);
+  const [newSubFolderName, setNewSubFolderName] = useState("");
+  const [appToast, setAppToast] = useState<string | null>(null);
 
   const [playerSession, setPlayerSession] = useState<{
     title: string;
@@ -93,7 +148,16 @@ export const App: React.FC = () => {
     startSec: number;
   } | null>(null);
 
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  const showToast = useCallback((msg: string) => {
+    setAppToast(msg);
+    window.setTimeout(() => setAppToast((prev) => (prev === msg ? null : prev)), 2400);
+  }, []);
+
   const persistState = useCallback((next: AppPersistedState) => {
+    stateRef.current = next;
     setState(next);
     invoke("save_state", { state: next }).catch(() => {});
   }, []);
@@ -107,6 +171,36 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const refreshDownloads = useCallback(async () => {
+    try {
+      const list = await invoke<StreamDownloadTask[]>("stream_list_downloads");
+      setDownloadTasks(list);
+
+      let newlyCompleted = false;
+      const nextDownloaded = { ...stateRef.current.downloadedStreams };
+      for (const task of list) {
+        if (task.status === "completed" && task.outputPath && !completedTaskIdsRef.current.has(task.id)) {
+          completedTaskIdsRef.current.add(task.id);
+          newlyCompleted = true;
+          nextDownloaded[task.url] = {
+            url: task.url,
+            filePath: task.outputPath,
+            fileName: task.outputPath.split("\\").pop() || task.title,
+            sizeBytes: task.downloadedBytes || task.totalBytes || 0,
+            downloadedAtMs: Date.now()
+          };
+        }
+      }
+      if (newlyCompleted) {
+        persistState({ ...stateRef.current, downloadedStreams: nextDownloaded });
+        refreshLibrary(stateRef.current.customFolders);
+        showToast("T\u1EA3i xong video! \u0110\u00E3 c\u1EADp nh\u1EADt Th\u01B0 vi\u1EC7n.");
+      }
+    } catch {
+      // ignore
+    }
+  }, [persistState, refreshLibrary, showToast]);
+
   useEffect(() => {
     invoke<string>("get_app_version").then(setAppVersion).catch(() => {});
     invoke<AppPersistedState>("load_state")
@@ -116,15 +210,34 @@ export const App: React.FC = () => {
           folderViewMode: loaded.folderViewMode || "grid",
           folderSort: loaded.folderSort || "name_asc",
           videoViewMode: loaded.videoViewMode || "grid",
-          otaRepo: loaded.otaRepo || "Melbournejr/ProPlayVideo-Desktop"
+          otaRepo: loaded.otaRepo || "Melbournejr/ProPlayVideo-Desktop",
+          globalPrefs: { ...DEFAULT_GLOBAL_PREFS, ...(loaded.globalPrefs || {}) },
+          videoPrefs: loaded.videoPrefs || {},
+          streamHistory: loaded.streamHistory || [],
+          streamHistoryLimit: loaded.streamHistoryLimit ?? 500,
+          m3uSources: loaded.m3uSources || [],
+          downloadedStreams: loaded.downloadedStreams || {}
         };
+        stateRef.current = merged;
         setState(merged);
         refreshLibrary(merged.customFolders);
       })
       .catch(() => refreshLibrary([]));
-  }, [refreshLibrary]);
+    refreshDownloads();
+  }, [refreshLibrary, refreshDownloads]);
 
-  // Sync maximized/fullscreen state to toggle rounded corners & resize handles
+  // Poll downloads while any task is active or while viewing Stream tab
+  const hasActiveDownloads = useMemo(
+    () => downloadTasks.some((t) => t.status === "downloading"),
+    [downloadTasks]
+  );
+
+  useEffect(() => {
+    if (!hasActiveDownloads && activeTab !== "stream") return;
+    const id = window.setInterval(refreshDownloads, hasActiveDownloads ? 500 : 2000);
+    return () => window.clearInterval(id);
+  }, [hasActiveDownloads, activeTab, refreshDownloads]);
+
   useEffect(() => {
     const syncMax = () => {
       invoke<boolean>("win_is_maximized").then(setIsMaximized).catch(() => {});
@@ -134,7 +247,6 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("resize", syncMax);
   }, []);
 
-  // Poll OTA download progress while active
   useEffect(() => {
     if (!otaDlStatus?.downloading) return;
     const id = window.setInterval(async () => {
@@ -154,16 +266,15 @@ export const App: React.FC = () => {
     [state.themeEngine, state.subVariant, state.glassAccent, state.lightMode]
   );
 
-  // Sync CSS vars onto :root so every element inherits exact Dark/Light text color
   useEffect(() => {
     const root = document.documentElement;
     Object.entries(cssVars).forEach(([k, v]) => root.style.setProperty(k, v));
   }, [cssVars]);
 
-  const stateRef = useRef(state);
-  stateRef.current = state;
-
-  const findSavedPosSec = (positions: Record<string, { positionSec: number; durationSec: number }>, path: string): number => {
+  const findSavedPosSec = (
+    positions: Record<string, { positionSec: number; durationSec: number }>,
+    path: string
+  ): number => {
     const direct = positions[path];
     if (direct) return direct.positionSec ?? 0;
     const lower = path.toLowerCase();
@@ -173,14 +284,52 @@ export const App: React.FC = () => {
     return 0;
   };
 
+  const getPerVideoPrefs = (target: string): PerVideoPrefs => {
+    const map = stateRef.current.videoPrefs || {};
+    const k = normKey(target);
+    const direct = map[target] || map[k];
+    if (direct) return { ...DEFAULT_PER_VIDEO_PREFS, ...direct };
+    for (const [entryKey, val] of Object.entries(map)) {
+      if (normKey(entryKey) === k) return { ...DEFAULT_PER_VIDEO_PREFS, ...val };
+    }
+    return { ...DEFAULT_PER_VIDEO_PREFS };
+  };
+
+  const handleUpdateGlobalPrefs = useCallback((patch: Partial<GlobalPlayerPrefs>) => {
+    setState((prev) => {
+      const next: AppPersistedState = {
+        ...prev,
+        globalPrefs: { ...prev.globalPrefs, ...patch }
+      };
+      stateRef.current = next;
+      invoke("save_state", { state: next }).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const handleUpdatePerVideoPrefs = useCallback((target: string, patch: Partial<PerVideoPrefs>) => {
+    setState((prev) => {
+      const key = normKey(target);
+      const existing = prev.videoPrefs[key] || prev.videoPrefs[target] || DEFAULT_PER_VIDEO_PREFS;
+      const nextMap = { ...prev.videoPrefs };
+      if (key !== target) delete nextMap[target];
+      nextMap[key] = { ...existing, ...patch };
+      const next: AppPersistedState = { ...prev, videoPrefs: nextMap };
+      stateRef.current = next;
+      invoke("save_state", { state: next }).catch(() => {});
+      return next;
+    });
+  }, []);
+
   const openVideo = (vid: DesktopVideoItem, playlist: DesktopVideoItem[]) => {
     const latest = stateRef.current;
     const idx = playlist.findIndex((v) => v.id === vid.id);
     const saved = findSavedPosSec(latest.positions, vid.path);
-    const nextHistory = [vid.path, ...latest.history.filter((p) => p.toLowerCase() !== vid.path.toLowerCase())].slice(0, 100);
-    const nextState = { ...latest, history: nextHistory };
-    stateRef.current = nextState;
-    persistState(nextState);
+    const nextHistory = [
+      vid.path,
+      ...latest.history.filter((p) => p.toLowerCase() !== vid.path.toLowerCase())
+    ].slice(0, 100);
+    persistState({ ...latest, history: nextHistory });
     setPlayerSession({
       title: vid.displayName,
       target: vid.path,
@@ -189,6 +338,50 @@ export const App: React.FC = () => {
       startSec: saved
     });
   };
+
+  const openStreamUrl = (url: string, title: string, group = "") => {
+    const latest = stateRef.current;
+    const now = Date.now();
+    const existing = latest.streamHistory.find((h) => h.url === url);
+    const entry: StreamEntry = existing
+      ? {
+          ...existing,
+          title: title && title !== url ? title : existing.title,
+          group: group || existing.group,
+          lastPlayedAtMs: now
+        }
+      : {
+          id: `st_${now}`,
+          url,
+          title: title || url,
+          pinned: false,
+          addedAtMs: now,
+          lastPlayedAtMs: now,
+          group
+        };
+    let merged = [entry, ...latest.streamHistory.filter((h) => h.url !== url)];
+    if (latest.streamHistoryLimit > 0) {
+      const pinned = merged.filter((x) => x.pinned);
+      const unpinned = merged.filter((x) => !x.pinned).slice(0, latest.streamHistoryLimit);
+      merged = [...pinned, ...unpinned];
+    }
+    persistState({ ...latest, streamHistory: merged });
+    setPlayerSession({
+      title: entry.title,
+      target: url,
+      playlist: [],
+      index: -1,
+      startSec: findSavedPosSec(latest.positions, url)
+    });
+  };
+
+  const requestDownload = useCallback(
+    async (url: string, title: string, mode: "rename" | "overwrite" = "rename") => {
+      await invoke<string>("stream_start_download", { url, title, mode });
+      refreshDownloads();
+    },
+    [refreshDownloads]
+  );
 
   const handleProgressSave = useCallback((targetPath: string, posSec: number, durSec: number) => {
     setState((prev) => {
@@ -209,6 +402,43 @@ export const App: React.FC = () => {
       return next;
     });
   }, []);
+
+  const migrateVideoPathInState = (oldPath: string, newPath: string | null) => {
+    const latest = stateRef.current;
+    const oldLow = oldPath.toLowerCase();
+
+    const nextPositions = { ...latest.positions };
+    const oldPosKey = Object.keys(nextPositions).find((k) => k.toLowerCase() === oldLow);
+    if (oldPosKey) {
+      const val = nextPositions[oldPosKey];
+      delete nextPositions[oldPosKey];
+      if (newPath) nextPositions[newPath] = val;
+    }
+
+    const nextVideoPrefs = { ...latest.videoPrefs };
+    const oldPrefKey = Object.keys(nextVideoPrefs).find((k) => k.toLowerCase() === oldLow);
+    if (oldPrefKey) {
+      const val = nextVideoPrefs[oldPrefKey];
+      delete nextVideoPrefs[oldPrefKey];
+      if (newPath) nextVideoPrefs[newPath.toLowerCase()] = val;
+    }
+
+    const nextWatchLater = newPath
+      ? latest.watchLater.map((p) => (p.toLowerCase() === oldLow ? newPath : p))
+      : latest.watchLater.filter((p) => p.toLowerCase() !== oldLow);
+
+    const nextHistory = newPath
+      ? latest.history.map((p) => (p.toLowerCase() === oldLow ? newPath : p))
+      : latest.history.filter((p) => p.toLowerCase() !== oldLow);
+
+    persistState({
+      ...latest,
+      positions: nextPositions,
+      videoPrefs: nextVideoPrefs,
+      watchLater: nextWatchLater,
+      history: nextHistory
+    });
+  };
 
   const toggleWatchLater = (path: string) => {
     const exists = state.watchLater.includes(path);
@@ -264,9 +494,17 @@ export const App: React.FC = () => {
   const isPro = state.themeEngine === "pro_monitor";
   const isVideoGrid = state.videoViewMode === "grid";
 
+  const activeDlCount = useMemo(
+    () => downloadTasks.filter((t) => t.status === "downloading").length,
+    [downloadTasks]
+  );
+
   if (playerSession) {
     return (
-      <div className={`app-shell theme-${state.themeEngine} player-transparent ${isMaximized ? "" : "windowed-frame"}`} style={cssVars as React.CSSProperties}>
+      <div
+        className={`app-shell theme-${state.themeEngine} player-transparent ${isMaximized ? "" : "windowed-frame"}`}
+        style={cssVars as React.CSSProperties}
+      >
         <ResizeHandles disabled={isMaximized} />
         <PlayerView
           title={playerSession.title}
@@ -275,10 +513,17 @@ export const App: React.FC = () => {
           currentIndex={playerSession.index}
           startSec={playerSession.startSec}
           themeEngine={state.themeEngine}
+          globalPrefs={state.globalPrefs}
+          perVideoPrefs={getPerVideoPrefs(playerSession.target)}
+          onUpdateGlobalPrefs={handleUpdateGlobalPrefs}
+          onUpdatePerVideoPrefs={handleUpdatePerVideoPrefs}
           onProgressSave={handleProgressSave}
           onSwitchIndex={(nextIdx) => {
             const nextVid = playerSession.playlist[nextIdx];
             if (nextVid) openVideo(nextVid, playerSession.playlist);
+          }}
+          onDownloadStream={(u, t) => {
+            requestDownload(u, t, "rename").catch(() => {});
           }}
           onBack={() => setPlayerSession(null)}
         />
@@ -288,7 +533,7 @@ export const App: React.FC = () => {
 
   const headerTitle =
     activeTab === "stream"
-      ? "Stream M\u1EA1ng"
+      ? "Stream & IPTV"
       : activeTab === "settings"
       ? "C\u00E0i \u0111\u1EB7t"
       : selectedFolderPath
@@ -296,8 +541,12 @@ export const App: React.FC = () => {
       : "Video Player Pro";
 
   return (
-    <div className={`app-shell theme-${state.themeEngine} ${isMaximized ? "" : "windowed-frame"}`} style={cssVars as React.CSSProperties}>
+    <div
+      className={`app-shell theme-${state.themeEngine} ${isMaximized ? "" : "windowed-frame"}`}
+      style={cssVars as React.CSSProperties}
+    >
       <ResizeHandles disabled={isMaximized} />
+
       {/* Custom 1-Line TitleBar */}
       <div className="titlebar optical-glass" data-tauri-drag-region>
         {activeTab === "library" && selectedFolderPath && (
@@ -346,7 +595,7 @@ export const App: React.FC = () => {
                       target: file,
                       playlist: [],
                       index: -1,
-                      startSec: state.positions[file]?.positionSec ?? 0
+                      startSec: findSavedPosSec(stateRef.current.positions, file)
                     });
                   }
                 }}
@@ -368,11 +617,29 @@ export const App: React.FC = () => {
         </div>
       </div>
 
+      {appToast && (
+        <div
+          className="optical-glass"
+          style={{
+            position: "fixed",
+            top: 68,
+            left: "50%",
+            transform: "translateX(-50%)",
+            padding: "7px 16px",
+            borderRadius: 99,
+            fontSize: 12.5,
+            fontWeight: 600,
+            zIndex: 130
+          }}
+        >
+          {appToast}
+        </div>
+      )}
+
       {/* Main Content */}
       <div className="main-scroll">
         {activeTab === "library" && (
           <div>
-            {/* Filter + Folder View Controls */}
             {!selectedFolderPath && !searchQuery && (
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14, flexWrap: "wrap", gap: 10 }}>
                 <div className="segmented-bar">
@@ -449,7 +716,7 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {/* Continue Watching Strip / Cinema Hero Banner */}
+            {/* Continue Watching / Cinema Hero */}
             {!selectedFolderPath && !searchQuery && libFilter === "folders" && continueWatching.length > 0 && (
               isCinema ? (
                 <div
@@ -517,7 +784,7 @@ export const App: React.FC = () => {
               )
             )}
 
-            {/* FOLDERS SECTION (3 selectable display modes) */}
+            {/* FOLDERS SECTION */}
             {!selectedFolderPath && !searchQuery && libFilter === "folders" ? (
               <div>
                 <div className={isPro ? "mono" : ""} style={{ fontSize: 13.5, fontWeight: 700, marginBottom: 10, color: isPro ? "var(--accent)" : "var(--text-primary)" }}>
@@ -592,30 +859,45 @@ export const App: React.FC = () => {
                 )}
               </div>
             ) : (
-              /* VIDEO COLLECTION WITH REAL THUMBNAILS */
+              /* VIDEO COLLECTION WITH FILE MANAGER ACTIONS */
               <div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, gap: 8 }}>
                   <span className={isPro ? "mono" : ""} style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
                     {`${displayedVideos.length} video`}
                   </span>
-                  {!isCinema && (
-                    <div className="segmented-bar">
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    {selectedFolderPath && (
                       <button
-                        className={`segmented-item ${isVideoGrid ? "active" : ""}`}
-                        title="L\u01B0\u1EDBi \u1EA3nh"
-                        onClick={() => persistState({ ...state, videoViewMode: "grid" })}
+                        className="pill-btn"
+                        style={{ height: 30, fontSize: 11.5 }}
+                        onClick={() => {
+                          setNewSubFolderName("");
+                          setNewSubFolderOpen(true);
+                        }}
                       >
-                        <LayoutGrid size={13} />
+                        <FolderPlus size={13} />
+                        <span>{"T\u1EA1o th\u01B0 m\u1EE5c con"}</span>
                       </button>
-                      <button
-                        className={`segmented-item ${!isVideoGrid ? "active" : ""}`}
-                        title="Danh s\u00E1ch"
-                        onClick={() => persistState({ ...state, videoViewMode: "list" })}
-                      >
-                        <List size={13} />
-                      </button>
-                    </div>
-                  )}
+                    )}
+                    {!isCinema && (
+                      <div className="segmented-bar">
+                        <button
+                          className={`segmented-item ${isVideoGrid ? "active" : ""}`}
+                          title="L\u01B0\u1EDBi \u1EA3nh"
+                          onClick={() => persistState({ ...state, videoViewMode: "grid" })}
+                        >
+                          <LayoutGrid size={13} />
+                        </button>
+                        <button
+                          className={`segmented-item ${!isVideoGrid ? "active" : ""}`}
+                          title="Danh s\u00E1ch"
+                          onClick={() => persistState({ ...state, videoViewMode: "list" })}
+                        >
+                          <List size={13} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 {isCinema ? (
@@ -639,6 +921,19 @@ export const App: React.FC = () => {
                             }}
                           />
                           <span className="badge" style={{ position: "absolute", top: 10, left: 10, background: "rgba(0,0,0,0.68)" }}>{v.extension}</span>
+                          <button
+                            className="icon-btn"
+                            style={{ position: "absolute", top: 8, right: 8, width: 28, height: 28, background: "rgba(0,0,0,0.55)", color: "#fff" }}
+                            title="T\u00F9y ch\u1ECDn t\u1EC7p"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setFileMenuVideo(v);
+                              setShowRenameBox(false);
+                              setFileDetails(null);
+                            }}
+                          >
+                            <MoreVertical size={14} />
+                          </button>
                           <div style={{ position: "absolute", left: 12, right: 12, bottom: 10 }}>
                             <div style={{ fontWeight: 700, fontSize: 13.5, color: "#fff", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                               {v.displayName}
@@ -666,7 +961,7 @@ export const App: React.FC = () => {
                             progressPercent={pct}
                             style={{ width: "100%", aspectRatio: "16 / 9", borderRadius: 0 }}
                           />
-                          <div style={{ padding: "9px 11px", display: "flex", alignItems: "center", gap: 8 }}>
+                          <div style={{ padding: "9px 11px", display: "flex", alignItems: "center", gap: 6 }}>
                             <div style={{ flex: 1, minWidth: 0 }}>
                               <div style={{ fontWeight: 600, fontSize: 13, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                                 {v.displayName}
@@ -677,14 +972,27 @@ export const App: React.FC = () => {
                             </div>
                             <button
                               className={`icon-btn ${inLater ? "active" : ""}`}
-                              style={{ width: 30, height: 30 }}
+                              style={{ width: 28, height: 28 }}
                               title="Xem sau"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 toggleWatchLater(v.path);
                               }}
                             >
-                              <Clock size={14} />
+                              <Clock size={13} />
+                            </button>
+                            <button
+                              className="icon-btn"
+                              style={{ width: 28, height: 28 }}
+                              title="T\u00F9y ch\u1ECDn t\u1EC7p"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setFileMenuVideo(v);
+                                setShowRenameBox(false);
+                                setFileDetails(null);
+                              }}
+                            >
+                              <MoreVertical size={13} />
                             </button>
                           </div>
                         </div>
@@ -725,6 +1033,18 @@ export const App: React.FC = () => {
                           >
                             <Clock size={15} />
                           </button>
+                          <button
+                            className="icon-btn"
+                            title="T\u00F9y ch\u1ECDn t\u1EC7p"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setFileMenuVideo(v);
+                              setShowRenameBox(false);
+                              setFileDetails(null);
+                            }}
+                          >
+                            <MoreVertical size={15} />
+                          </button>
                         </div>
                       );
                     })}
@@ -735,43 +1055,26 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {/* TAB 2: STREAM MẠNG */}
+        {/* TAB 2: STREAM & IPTV M3U + DOWNLOADER */}
         {activeTab === "stream" && (
-          <div style={{ maxWidth: 680, margin: "0 auto", display: "flex", flexDirection: "column", gap: 12 }}>
-            <div className="media-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 12, cursor: "default" }}>
-              <div style={{ fontWeight: 700, fontSize: 15 }}>{"Ph\u00E1t lu\u1ED3ng Stream M\u1EA1ng (MP4, MKV, HLS .m3u8)"}</div>
-              <input
-                className="glass-input"
-                value={streamUrlInput}
-                onChange={(e) => setStreamUrlInput(e.target.value)}
-                placeholder={"D\u00E1n URL video (https://...)"}
-              />
-              <input
-                className="glass-input"
-                value={streamTitleInput}
-                onChange={(e) => setStreamTitleInput(e.target.value)}
-                placeholder={"T\u00EAn g\u1EE3i nh\u1EDB (t\u00F9y ch\u1ECDn)"}
-              />
-              <button
-                className="pill-btn active"
-                style={{ justifyContent: "center", height: 40 }}
-                onClick={() => {
-                  const u = streamUrlInput.trim();
-                  if (!u) return;
-                  setPlayerSession({
-                    title: streamTitleInput.trim() || u,
-                    target: u,
-                    playlist: [],
-                    index: -1,
-                    startSec: state.positions[u]?.positionSec ?? 0
-                  });
-                }}
-              >
-                <Play size={15} />
-                <span>{"B\u1EAFt \u0111\u1EA7u ph\u00E1t Stream"}</span>
-              </button>
-            </div>
-          </div>
+          <StreamHub
+            state={state}
+            downloadTasks={downloadTasks}
+            isPro={isPro}
+            onPersistState={persistState}
+            onPlayStream={openStreamUrl}
+            onPlayLocalPath={(path, title) => {
+              setPlayerSession({
+                title,
+                target: path,
+                playlist: [],
+                index: -1,
+                startSec: findSavedPosSec(stateRef.current.positions, path)
+              });
+            }}
+            onRequestDownload={requestDownload}
+            onRefreshDownloads={refreshDownloads}
+          />
         )}
 
         {/* TAB 3: CÀI ĐẶT */}
@@ -854,7 +1157,6 @@ export const App: React.FC = () => {
               )}
             </div>
 
-            {/* Tùy chọn kiểu hiển thị thư mục */}
             <div className="media-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 10, cursor: "default" }}>
               <div style={{ fontWeight: 700, fontSize: 14 }}>{"Ki\u1EC3u hi\u1EC3n th\u1ECB Th\u01B0 m\u1EE5c"}</div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
@@ -897,7 +1199,7 @@ export const App: React.FC = () => {
               )}
             </div>
 
-            {/* Thẻ Cập nhật phần mềm tự động (OTA) */}
+            {/* OTA Updater Card */}
             <div className="media-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 10, cursor: "default" }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -909,11 +1211,7 @@ export const App: React.FC = () => {
                     </div>
                   </div>
                 </div>
-                <button
-                  className="pill-btn"
-                  style={{ height: 28, fontSize: 11.5 }}
-                  onClick={() => setShowOtaAdvanced(!showOtaAdvanced)}
-                >
+                <button className="pill-btn" style={{ height: 28, fontSize: 11.5 }} onClick={() => setShowOtaAdvanced(!showOtaAdvanced)}>
                   {showOtaAdvanced ? "\u1EA8n" : "N\u00E2ng cao"}
                 </button>
               </div>
@@ -1041,6 +1339,220 @@ export const App: React.FC = () => {
         )}
       </div>
 
+      {/* Video File Manager Modal */}
+      {fileMenuVideo && (
+        <div className="modal-backdrop" onClick={() => setFileMenuVideo(null)}>
+          <div className="modal-card optical-glass" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <div style={{ fontWeight: 700, fontSize: 14, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                {fileMenuVideo.displayName}
+              </div>
+              <button className="icon-btn" style={{ width: 28, height: 28 }} onClick={() => setFileMenuVideo(null)}>
+                <X size={14} />
+              </button>
+            </div>
+
+            {showRenameBox ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <input
+                  autoFocus
+                  className="glass-input"
+                  value={fileRenameInput}
+                  onChange={(e) => setFileRenameInput(e.target.value)}
+                />
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <button className="pill-btn" onClick={() => setShowRenameBox(false)}>{"Quay l\u1EA1i"}</button>
+                  <button
+                    className="pill-btn active"
+                    onClick={async () => {
+                      try {
+                        const newPath = await invoke<string>("fs_rename_file", {
+                          oldPath: fileMenuVideo.path,
+                          newName: fileRenameInput
+                        });
+                        migrateVideoPathInState(fileMenuVideo.path, newPath);
+                        setFileMenuVideo(null);
+                        refreshLibrary(state.customFolders);
+                        showToast("\u0110\u00E3 \u0111\u1ED5i t\u00EAn t\u1EC7p th\u00E0nh c\u00F4ng");
+                      } catch (e) {
+                        showToast(`L\u1ED7i \u0111\u1ED5i t\u00EAn: ${String(e)}`);
+                      }
+                    }}
+                  >
+                    {"X\u00E1c nh\u1EADn \u0111\u1ED5i t\u00EAn"}
+                  </button>
+                </div>
+              </div>
+            ) : fileDetails ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5 }}>
+                <div><strong>{"T\u00EAn: "}</strong>{fileDetails.fileName}</div>
+                <div><strong>{"Dung l\u01B0\u1EE3ng: "}</strong>{formatBytes(fileDetails.size)}</div>
+                <div><strong>{"\u0110\u1ECBnh d\u1EA1ng: "}</strong>{fileDetails.extension}</div>
+                <div className="mono" style={{ fontSize: 11, color: "var(--text-secondary)", wordBreak: "break-all" }}>
+                  {fileDetails.path}
+                </div>
+                <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 6 }}>
+                  <button className="pill-btn" onClick={() => setFileDetails(null)}>{"\u0110\u00F3ng chi ti\u1EBFt"}</button>
+                </div>
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <button
+                  className="pill-btn"
+                  style={{ justifyContent: "flex-start" }}
+                  onClick={() => {
+                    setFileRenameInput(fileMenuVideo.displayName);
+                    setShowRenameBox(true);
+                  }}
+                >
+                  <Edit3 size={14} />
+                  <span>{"\u0110\u1ED5i t\u00EAn t\u1EC7p"}</span>
+                </button>
+                <button
+                  className="pill-btn"
+                  style={{ justifyContent: "flex-start" }}
+                  onClick={async () => {
+                    const dest = await invoke<string | null>("pick_folder");
+                    if (!dest) return;
+                    try {
+                      const newPath = await invoke<string>("fs_move_file", { srcPath: fileMenuVideo.path, destDir: dest });
+                      migrateVideoPathInState(fileMenuVideo.path, newPath);
+                      setFileMenuVideo(null);
+                      refreshLibrary(state.customFolders);
+                      showToast("\u0110\u00E3 di chuy\u1EC3n t\u1EC7p");
+                    } catch (e) {
+                      showToast(`L\u1ED7i di chuy\u1EC3n: ${String(e)}`);
+                    }
+                  }}
+                >
+                  <FolderOpen size={14} />
+                  <span>{"Di chuy\u1EC3n \u0111\u1EBFn th\u01B0 m\u1EE5c..."}</span>
+                </button>
+                <button
+                  className="pill-btn"
+                  style={{ justifyContent: "flex-start" }}
+                  onClick={async () => {
+                    const dest = await invoke<string | null>("pick_folder");
+                    if (!dest) return;
+                    try {
+                      await invoke<string>("fs_copy_file", { srcPath: fileMenuVideo.path, destDir: dest });
+                      setFileMenuVideo(null);
+                      refreshLibrary(state.customFolders);
+                      showToast("\u0110\u00E3 sao ch\u00E9p t\u1EC7p");
+                    } catch (e) {
+                      showToast(`L\u1ED7i sao ch\u00E9p: ${String(e)}`);
+                    }
+                  }}
+                >
+                  <Copy size={14} />
+                  <span>{"Sao ch\u00E9p \u0111\u1EBFn th\u01B0 m\u1EE5c..."}</span>
+                </button>
+                <button
+                  className="pill-btn"
+                  style={{ justifyContent: "flex-start" }}
+                  onClick={() => {
+                    invoke("fs_reveal_in_explorer", { path: fileMenuVideo.path }).catch(() => {});
+                    setFileMenuVideo(null);
+                  }}
+                >
+                  <ExternalLink size={14} />
+                  <span>{"M\u1EDF trong Windows Explorer"}</span>
+                </button>
+                <button
+                  className="pill-btn"
+                  style={{ justifyContent: "flex-start" }}
+                  onClick={async () => {
+                    try {
+                      const det = await invoke<FileDetails>("fs_get_file_details", { path: fileMenuVideo.path });
+                      setFileDetails(det);
+                    } catch (e) {
+                      showToast(`L\u1ED7i: ${String(e)}`);
+                    }
+                  }}
+                >
+                  <Info size={14} />
+                  <span>{"Xem chi ti\u1EBFt t\u1EC7p"}</span>
+                </button>
+                <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+                  <button
+                    className="pill-btn danger"
+                    style={{ flex: 1, justifyContent: "center" }}
+                    onClick={async () => {
+                      try {
+                        await invoke("fs_delete_file", { path: fileMenuVideo.path, permanent: false });
+                        migrateVideoPathInState(fileMenuVideo.path, null);
+                        setFileMenuVideo(null);
+                        refreshLibrary(state.customFolders);
+                        showToast("\u0110\u00E3 chuy\u1EC3n v\u00E0o Th\u00F9ng r\u00E1c");
+                      } catch (e) {
+                        showToast(`L\u1ED7i x\u00F3a: ${String(e)}`);
+                      }
+                    }}
+                  >
+                    <Trash2 size={14} />
+                    <span>{"X\u00F3a v\u00E0o Th\u00F9ng r\u00E1c"}</span>
+                  </button>
+                  <button
+                    className="pill-btn danger"
+                    style={{ justifyContent: "center" }}
+                    onClick={async () => {
+                      if (!window.confirm(`X\u00F3a v\u0129nh vi\u1EC5n "${fileMenuVideo.displayName}"? Kh\u00F4ng th\u1EC3 kh\u00F4i ph\u1EE5c.`)) return;
+                      try {
+                        await invoke("fs_delete_file", { path: fileMenuVideo.path, permanent: true });
+                        migrateVideoPathInState(fileMenuVideo.path, null);
+                        setFileMenuVideo(null);
+                        refreshLibrary(state.customFolders);
+                        showToast("\u0110\u00E3 x\u00F3a v\u0129nh vi\u1EC5n");
+                      } catch (e) {
+                        showToast(`L\u1ED7i x\u00F3a: ${String(e)}`);
+                      }
+                    }}
+                  >
+                    {"X\u00F3a v\u0129nh vi\u1EC5n"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Create Subfolder Modal */}
+      {newSubFolderOpen && selectedFolderPath && (
+        <div className="modal-backdrop" onClick={() => setNewSubFolderOpen(false)}>
+          <div className="modal-card optical-glass" onClick={(e) => e.stopPropagation()}>
+            <div style={{ fontWeight: 700, fontSize: 15 }}>{"T\u1EA1o th\u01B0 m\u1EE5c con m\u1EDBi"}</div>
+            <input
+              autoFocus
+              className="glass-input"
+              value={newSubFolderName}
+              onChange={(e) => setNewSubFolderName(e.target.value)}
+              placeholder={"Nh\u1EADp t\u00EAn th\u01B0 m\u1EE5c..."}
+            />
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button className="pill-btn" onClick={() => setNewSubFolderOpen(false)}>{"H\u1EE7y"}</button>
+              <button
+                className="pill-btn active"
+                onClick={async () => {
+                  try {
+                    await invoke<string>("fs_create_folder", {
+                      parentDir: selectedFolderPath,
+                      folderName: newSubFolderName
+                    });
+                    setNewSubFolderOpen(false);
+                    showToast("\u0110\u00E3 t\u1EA1o th\u01B0 m\u1EE5c con");
+                  } catch (e) {
+                    showToast(`L\u1ED7i: ${String(e)}`);
+                  }
+                }}
+              >
+                {"T\u1EA1o"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Floating Bottom Dock */}
       <div className="floating-dock optical-glass">
         <button className={`dock-item ${activeTab === "library" ? "active" : ""}`} onClick={() => setActiveTab("library")}>
@@ -1050,6 +1562,7 @@ export const App: React.FC = () => {
         <button className={`dock-item ${activeTab === "stream" ? "active" : ""}`} onClick={() => setActiveTab("stream")}>
           <Globe size={16} />
           <span>{"Stream"}</span>
+          {activeDlCount > 0 && <span className="dock-badge">{activeDlCount}</span>}
         </button>
         <button className={`dock-item ${activeTab === "settings" ? "active" : ""}`} onClick={() => setActiveTab("settings")}>
           <Settings size={16} />

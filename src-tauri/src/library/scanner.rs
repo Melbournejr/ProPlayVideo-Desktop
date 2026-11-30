@@ -50,6 +50,126 @@ pub struct WatchProgressEntry {
     pub updated_at_ms: u64,
 }
 
+fn default_volume() -> f64 { 100.0 }
+fn default_true() -> bool { true }
+fn default_eq_bands() -> Vec<f32> { vec![0.0, 0.0, 0.0, 0.0, 0.0] }
+fn default_sub_scale() -> f64 { 1.0 }
+fn default_sub_color() -> String { "#FFFFFF".to_string() }
+fn default_aspect_mode() -> String { "fit".to_string() }
+fn default_speed() -> f64 { 1.0 }
+fn default_zoom_percent() -> i32 { 100 }
+fn default_stream_limit() -> u32 { 500 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalPlayerPrefs {
+    #[serde(default = "default_volume")]
+    pub volume: f64,
+    #[serde(default = "default_true")]
+    pub audio_downmix_stereo: bool,
+    #[serde(default = "default_eq_bands")]
+    pub eq_bands: Vec<f32>,
+    #[serde(default = "default_true")]
+    pub sub_visible: bool,
+    #[serde(default = "default_sub_scale")]
+    pub sub_scale: f64,
+    #[serde(default = "default_sub_color")]
+    pub sub_color: String,
+    #[serde(default = "default_aspect_mode")]
+    pub aspect_mode: String,
+}
+
+impl Default for GlobalPlayerPrefs {
+    fn default() -> Self {
+        Self {
+            volume: default_volume(),
+            audio_downmix_stereo: true,
+            eq_bands: default_eq_bands(),
+            sub_visible: true,
+            sub_scale: default_sub_scale(),
+            sub_color: default_sub_color(),
+            aspect_mode: default_aspect_mode(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerVideoPrefs {
+    #[serde(default = "default_speed")]
+    pub speed: f64,
+    #[serde(default)]
+    pub audio_track_id: Option<i64>,
+    #[serde(default)]
+    pub external_sub_path: Option<String>,
+    #[serde(default)]
+    pub saturation: i32,
+    #[serde(default)]
+    pub contrast: i32,
+    #[serde(default)]
+    pub brightness: i32,
+    #[serde(default)]
+    pub mirror: bool,
+    #[serde(default = "default_zoom_percent")]
+    pub zoom_percent: i32,
+}
+
+impl Default for PerVideoPrefs {
+    fn default() -> Self {
+        Self {
+            speed: 1.0,
+            audio_track_id: None,
+            external_sub_path: None,
+            saturation: 0,
+            contrast: 0,
+            brightness: 0,
+            mirror: false,
+            zoom_percent: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamEntry {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub added_at_ms: u64,
+    #[serde(default)]
+    pub last_played_at_ms: u64,
+    #[serde(default)]
+    pub group: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct M3uSource {
+    pub id: String,
+    pub name: String,
+    pub source_type: String,
+    pub location: String,
+    #[serde(default)]
+    pub channel_count: usize,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedStreamRecord {
+    pub url: String,
+    pub file_path: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub downloaded_at_ms: u64,
+}
+
 fn default_theme_engine() -> String { "liquid_glass".to_string() }
 fn default_sub_variant() -> String { "cinema_netflix".to_string() }
 fn default_glass_accent() -> String { "apple_ice".to_string() }
@@ -84,6 +204,18 @@ pub struct AppPersistedState {
     pub watch_later: Vec<String>,
     #[serde(default)]
     pub history: Vec<String>,
+    #[serde(default)]
+    pub global_prefs: GlobalPlayerPrefs,
+    #[serde(default)]
+    pub video_prefs: HashMap<String, PerVideoPrefs>,
+    #[serde(default)]
+    pub stream_history: Vec<StreamEntry>,
+    #[serde(default = "default_stream_limit")]
+    pub stream_history_limit: u32,
+    #[serde(default)]
+    pub m3u_sources: Vec<M3uSource>,
+    #[serde(default)]
+    pub downloaded_streams: HashMap<String, DownloadedStreamRecord>,
 }
 
 impl AppPersistedState {
@@ -101,6 +233,12 @@ impl AppPersistedState {
             positions: HashMap::new(),
             watch_later: Vec::new(),
             history: Vec::new(),
+            global_prefs: GlobalPlayerPrefs::default(),
+            video_prefs: HashMap::new(),
+            stream_history: Vec::new(),
+            stream_history_limit: default_stream_limit(),
+            m3u_sources: Vec::new(),
+            downloaded_streams: HashMap::new(),
         }
     }
 }
@@ -125,6 +263,15 @@ pub fn load_persisted_state() -> AppPersistedState {
             if parsed.folder_sort.is_empty() { parsed.folder_sort = default_folder_sort(); }
             if parsed.video_view_mode.is_empty() { parsed.video_view_mode = default_view_mode(); }
             if parsed.ota_repo.is_empty() { parsed.ota_repo = default_ota_repo(); }
+            if parsed.global_prefs.eq_bands.len() != 5 {
+                parsed.global_prefs.eq_bands = default_eq_bands();
+            }
+            if parsed.global_prefs.sub_color.is_empty() {
+                parsed.global_prefs.sub_color = default_sub_color();
+            }
+            if parsed.global_prefs.aspect_mode.is_empty() {
+                parsed.global_prefs.aspect_mode = default_aspect_mode();
+            }
             return parsed;
         }
     }

@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowLeft,
   Camera,
+  Download,
   FlipHorizontal2,
   Maximize,
   Minimize2,
@@ -20,7 +21,14 @@ import {
   Volume2,
   X
 } from "lucide-react";
-import { DesktopVideoItem, PlayerSnapshot, ThemeEngineId } from "../types";
+import {
+  DesktopVideoItem,
+  GlobalPlayerPrefs,
+  PerVideoPrefs,
+  PlaybackInitOptions,
+  PlayerSnapshot,
+  ThemeEngineId
+} from "../types";
 import { formatSec, SeekBar } from "./SeekBar";
 
 interface PlayerViewProps {
@@ -30,8 +38,13 @@ interface PlayerViewProps {
   currentIndex: number;
   startSec: number;
   themeEngine: ThemeEngineId;
+  globalPrefs: GlobalPlayerPrefs;
+  perVideoPrefs: PerVideoPrefs;
+  onUpdateGlobalPrefs: (patch: Partial<GlobalPlayerPrefs>) => void;
+  onUpdatePerVideoPrefs: (target: string, patch: Partial<PerVideoPrefs>) => void;
   onProgressSave: (target: string, posSec: number, durSec: number) => void;
   onSwitchIndex: (newIndex: number) => void;
+  onDownloadStream?: (url: string, title: string) => void;
   onBack: () => void;
 }
 
@@ -52,8 +65,13 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   currentIndex,
   startSec,
   themeEngine,
+  globalPrefs,
+  perVideoPrefs,
+  onUpdateGlobalPrefs,
+  onUpdatePerVideoPrefs,
   onProgressSave,
   onSwitchIndex,
+  onDownloadStream,
   onBack
 }) => {
   const [snap, setSnap] = useState<PlayerSnapshot | null>(null);
@@ -62,6 +80,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const [studioTab, setStudioTab] = useState<"video" | "audio">("video");
   const [toast, setToast] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
   const hideTimer = useRef<number | null>(null);
   const hudHoveredRef = useRef(false);
   const lastSavedTick = useRef(0);
@@ -70,9 +89,16 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const openedAtRef = useRef<number>(Date.now());
   const pollInFlightRef = useRef(false);
 
+  // Luon doc prefs moi nhat ma khong trigger reload video trong useEffect
+  const globalPrefsRef = useRef(globalPrefs);
+  globalPrefsRef.current = globalPrefs;
+  const perVideoPrefsRef = useRef(perVideoPrefs);
+  perVideoPrefsRef.current = perVideoPrefs;
+
   const hasPlaylist = playlist.length > 1 && currentIndex >= 0;
   const hasPrev = hasPlaylist && currentIndex > 0;
   const hasNext = hasPlaylist && currentIndex < playlist.length - 1;
+  const isHttpStream = /^https?:\/\//i.test(target);
 
   const persistIfValid = (overridePos?: number) => {
     const s = latestSnapRef.current;
@@ -89,7 +115,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
 
   const flashToast = (msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(prev => (prev === msg ? null : prev)), 1500);
+    window.setTimeout(() => setToast((prev) => (prev === msg ? null : prev)), 1600);
   };
 
   const scheduleHide = (delayMs = 1300) => {
@@ -106,12 +132,32 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     scheduleHide(1300);
   };
 
+  // Nap video & tu dong ap dung cai dat 2 tang (Chung + Rieng tung video)
   useEffect(() => {
     eofHandledRef.current = false;
     openedAtRef.current = Date.now();
     latestSnapRef.current = null;
     setErrorMsg(null);
-    invoke("mpv_play", { target, startSec }).catch((err) => {
+    const gp = globalPrefsRef.current;
+    const vp = perVideoPrefsRef.current;
+    const initOpts: PlaybackInitOptions = {
+      volume: gp.volume,
+      audioDownmixStereo: gp.audioDownmixStereo,
+      eqBands: gp.eqBands,
+      subVisible: gp.subVisible,
+      subScale: gp.subScale,
+      subColor: gp.subColor,
+      aspectMode: gp.aspectMode,
+      speed: vp.speed,
+      audioTrackId: vp.audioTrackId,
+      externalSubPath: vp.externalSubPath,
+      saturation: vp.saturation,
+      contrast: vp.contrast,
+      brightness: vp.brightness,
+      mirror: vp.mirror,
+      zoomPercent: vp.zoomPercent
+    };
+    invoke("mpv_play", { target, startSec, initOpts }).catch((err) => {
       setErrorMsg(String(err));
     });
     if (startSec > 2) {
@@ -146,7 +192,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             onProgressSave(target, 0, s.durationSec);
           }
           if (hasNext) {
-            switchWithSave(currentIndex + 1);
+            onSwitchIndex(currentIndex + 1);
           }
         }
       } catch {
@@ -157,6 +203,68 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     }, 250);
     return () => window.clearInterval(id);
   }, [target, startSec, hasNext, currentIndex, onProgressSave, onSwitchIndex]);
+
+  const applyVolume = (nextVol: number) => {
+    const clamped = Math.min(200, Math.max(0, Math.round(nextVol)));
+    setSnap((prev) => (prev ? { ...prev, volume: clamped } : prev));
+    invoke("mpv_set_volume", { volume: clamped });
+    onUpdateGlobalPrefs({ volume: clamped });
+  };
+
+  const applySpeed = (nextSpeed: number) => {
+    setSnap((prev) => (prev ? { ...prev, speed: nextSpeed } : prev));
+    invoke("mpv_set_speed", { speed: nextSpeed });
+    onUpdatePerVideoPrefs(target, { speed: nextSpeed });
+  };
+
+  const applyVideoFilters = (patch: Partial<PlayerSnapshot>) => {
+    const cur = snap;
+    const saturation = patch.saturation ?? cur?.saturation ?? perVideoPrefs.saturation;
+    const contrast = patch.contrast ?? cur?.contrast ?? perVideoPrefs.contrast;
+    const brightness = patch.brightness ?? cur?.brightness ?? perVideoPrefs.brightness;
+    const mirror = patch.mirror ?? cur?.mirror ?? perVideoPrefs.mirror;
+    const zoomPercent = patch.zoomPercent ?? cur?.zoomPercent ?? perVideoPrefs.zoomPercent;
+    const aspectMode = patch.aspectMode ?? cur?.aspectMode ?? globalPrefs.aspectMode;
+
+    setSnap((prev) =>
+      prev
+        ? { ...prev, saturation, contrast, brightness, mirror, zoomPercent, aspectMode }
+        : prev
+    );
+    invoke("mpv_set_video_filters", {
+      saturation,
+      contrast,
+      brightness,
+      mirror,
+      zoomPercent,
+      aspectMode
+    });
+
+    if (patch.aspectMode !== undefined) {
+      onUpdateGlobalPrefs({ aspectMode });
+    }
+    if (
+      patch.saturation !== undefined ||
+      patch.contrast !== undefined ||
+      patch.brightness !== undefined ||
+      patch.mirror !== undefined ||
+      patch.zoomPercent !== undefined
+    ) {
+      onUpdatePerVideoPrefs(target, { saturation, contrast, brightness, mirror, zoomPercent });
+    }
+  };
+
+  const applyEqBands = (bands: number[]) => {
+    setSnap((prev) => (prev ? { ...prev, eqBands: bands } : prev));
+    invoke("mpv_set_eq_bands", { bands });
+    onUpdateGlobalPrefs({ eqBands: bands });
+  };
+
+  const applySubtitleStyle = (visible: boolean, scale: number, color: string) => {
+    setSnap((prev) => (prev ? { ...prev, subVisible: visible, subScale: scale, subColor: color } : prev));
+    invoke("mpv_set_subtitle_style", { visible, scale, color });
+    onUpdateGlobalPrefs({ subVisible: visible, subScale: scale, subColor: color });
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -171,17 +279,17 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         invoke("mpv_seek_relative", { deltaSec: -5 });
         flashToast("-5s");
       } else if (e.code === "ArrowUp") {
-        const nextVol = Math.min(200, Math.round((snap?.volume ?? 100) + 10));
-        invoke("mpv_set_volume", { volume: nextVol });
+        const nextVol = Math.min(200, Math.round((latestSnapRef.current?.volume ?? globalPrefsRef.current.volume) + 10));
+        applyVolume(nextVol);
         flashToast(`\u00C2m l\u01B0\u1EE3ng: ${nextVol}%`);
       } else if (e.code === "ArrowDown") {
-        const nextVol = Math.max(0, Math.round((snap?.volume ?? 100) - 10));
-        invoke("mpv_set_volume", { volume: nextVol });
+        const nextVol = Math.max(0, Math.round((latestSnapRef.current?.volume ?? globalPrefsRef.current.volume) - 10));
+        applyVolume(nextVol);
         flashToast(`\u00C2m l\u01B0\u1EE3ng: ${nextVol}%`);
       } else if (e.key.toLowerCase() === "f") {
         invoke("win_toggle_fullscreen");
       } else if (e.key.toLowerCase() === "m") {
-        invoke("mpv_set_mini_player", { enable: !(snap?.isMiniPlayer ?? false) });
+        invoke("mpv_set_mini_player", { enable: !(latestSnapRef.current?.isMiniPlayer ?? false) });
       } else if (e.code === "Escape") {
         if (modal !== "none") setModal("none");
         else handleExit();
@@ -189,24 +297,12 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [snap, modal]);
+  }, [modal, target]);
 
   const handleExit = async () => {
     persistIfValid();
     await invoke("mpv_stop").catch(() => {});
     onBack();
-  };
-
-  const applyVideoFilters = (patch: Partial<PlayerSnapshot>) => {
-    const cur = snap;
-    invoke("mpv_set_video_filters", {
-      saturation: patch.saturation ?? cur?.saturation ?? 0,
-      contrast: patch.contrast ?? cur?.contrast ?? 0,
-      brightness: patch.brightness ?? cur?.brightness ?? 0,
-      mirror: patch.mirror ?? cur?.mirror ?? false,
-      zoomPercent: patch.zoomPercent ?? cur?.zoomPercent ?? 100,
-      aspectMode: patch.aspectMode ?? cur?.aspectMode ?? "fit"
-    });
   };
 
   const isMini = snap?.isMiniPlayer ?? false;
@@ -290,7 +386,10 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             positionSec={snap?.positionSec ?? 0}
             durationSec={snap?.durationSec ?? 1}
             themeEngine={themeEngine}
-            onSeek={(sec) => { invoke("mpv_seek_absolute", { sec }); persistIfValid(sec); }}
+            onSeek={(sec) => {
+              invoke("mpv_seek_absolute", { sec });
+              persistIfValid(sec);
+            }}
           />
         </div>
       </div>
@@ -312,8 +411,8 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       }}
       onWheel={(e) => {
         const delta = e.deltaY < 0 ? 5 : -5;
-        const nextVol = Math.min(200, Math.max(0, Math.round((snap?.volume ?? 100) + delta)));
-        invoke("mpv_set_volume", { volume: nextVol });
+        const nextVol = Math.min(200, Math.max(0, Math.round((snap?.volume ?? globalPrefs.volume) + delta)));
+        applyVolume(nextVol);
         flashToast(`\u00C2m l\u01B0\u1EE3ng: ${nextVol}%`);
       }}
       onDoubleClick={(e) => {
@@ -390,7 +489,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
           }}
         >
           <div className="cinema-hud-inner">
-            {/* Slim Top Line: Back + Title + Res + PiP + Fullscreen */}
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
               <button className="icon-btn" style={{ width: 28, height: 28 }} onClick={handleExit} title="Quay l\u1EA1i">
                 <ArrowLeft size={14} />
@@ -419,30 +517,31 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               </button>
             </div>
 
-            {/* Inline SeekBar */}
             <SeekBar
               positionSec={snap?.positionSec ?? 0}
               durationSec={snap?.durationSec ?? 1}
               themeEngine={themeEngine}
-              onSeek={(sec) => { invoke("mpv_seek_absolute", { sec }); persistIfValid(sec); }}
+              onSeek={(sec) => {
+                invoke("mpv_seek_absolute", { sec });
+                persistIfValid(sec);
+              }}
             />
 
-            {/* Compact Control Row */}
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 6, gap: 8 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                 <button
-                  className={`pill-btn ${(snap?.speed ?? 1) !== 1 ? "active" : ""}`}
+                  className={`pill-btn ${(snap?.speed ?? perVideoPrefs.speed) !== 1 ? "active" : ""}`}
                   style={{ height: 28, padding: "0 10px", fontSize: 11.5 }}
                   onClick={() => {
                     const speeds = [0.5, 0.75, 1, 1.25, 1.5, 2];
-                    const cur = snap?.speed ?? 1;
-                    const idx = speeds.findIndex(v => Math.abs(v - cur) < 0.05);
+                    const cur = snap?.speed ?? perVideoPrefs.speed;
+                    const idx = speeds.findIndex((v) => Math.abs(v - cur) < 0.05);
                     const next = speeds[(idx + 1) % speeds.length];
-                    invoke("mpv_set_speed", { speed: next });
-                    flashToast(`T\u1ED1c \u0111\u1ED9: ${next}x`);
+                    applySpeed(next);
+                    flashToast(`T\u1ED1c \u0111\u1ED9: ${next}x (\u0111\u00E3 l\u01B0u ri\u00EAng)`);
                   }}
                 >
-                  {`${(snap?.speed ?? 1).toFixed(2).replace(/\.00$/, "")}x`}
+                  {`${(snap?.speed ?? perVideoPrefs.speed).toFixed(2).replace(/\.00$/, "")}x`}
                 </button>
 
                 <div style={{ display: "flex", alignItems: "center", gap: 5, color: "#fff" }}>
@@ -451,11 +550,11 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                     type="range"
                     min={0}
                     max={200}
-                    value={Math.round(snap?.volume ?? 100)}
-                    onChange={(e) => invoke("mpv_set_volume", { volume: Number(e.target.value) })}
+                    value={Math.round(snap?.volume ?? globalPrefs.volume)}
+                    onChange={(e) => applyVolume(Number(e.target.value))}
                     style={{ width: 64, accentColor: "var(--accent)" }}
                   />
-                  <span className="mono" style={{ fontSize: 11, minWidth: 32 }}>{`${Math.round(snap?.volume ?? 100)}%`}</span>
+                  <span className="mono" style={{ fontSize: 11, minWidth: 32 }}>{`${Math.round(snap?.volume ?? globalPrefs.volume)}%`}</span>
                 </div>
               </div>
 
@@ -520,6 +619,9 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 13.5 }}>
               <Sparkles size={15} color="var(--accent)" />
               <span>{"Pro Studio"}</span>
+              <span style={{ fontSize: 10.5, fontWeight: 500, color: "rgba(255,255,255,0.62)" }}>
+                {studioTab === "video" ? "(L\u01B0u ri\u00EAng video n\u00E0y)" : "(L\u01B0u chung to\u00E0n app)"}
+              </span>
             </div>
             <button className="icon-btn" style={{ width: 28, height: 28 }} onClick={() => setModal("none")}><X size={14} /></button>
           </div>
@@ -565,10 +667,10 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               </div>
 
               {[
-                { label: "\u0110\u1ED9 t\u01B0\u01A1i m\u00E0u", min: -100, max: 100, val: snap?.saturation ?? 0, key: "saturation" as const },
-                { label: "T\u01B0\u01A1ng ph\u1EA3n", min: -100, max: 100, val: snap?.contrast ?? 0, key: "contrast" as const },
-                { label: "\u0110\u1ED9 s\u00E1ng", min: -100, max: 100, val: snap?.brightness ?? 0, key: "brightness" as const },
-                { label: "Ph\u00F3ng to (%)", min: 100, max: 400, val: snap?.zoomPercent ?? 100, key: "zoomPercent" as const }
+                { label: "\u0110\u1ED9 t\u01B0\u01A1i m\u00E0u", min: -100, max: 100, val: snap?.saturation ?? perVideoPrefs.saturation, key: "saturation" as const },
+                { label: "T\u01B0\u01A1ng ph\u1EA3n", min: -100, max: 100, val: snap?.contrast ?? perVideoPrefs.contrast, key: "contrast" as const },
+                { label: "\u0110\u1ED9 s\u00E1ng", min: -100, max: 100, val: snap?.brightness ?? perVideoPrefs.brightness, key: "brightness" as const },
+                { label: "Ph\u00F3ng to (%)", min: 100, max: 400, val: snap?.zoomPercent ?? perVideoPrefs.zoomPercent, key: "zoomPercent" as const }
               ].map((row) => (
                 <div key={row.key} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12 }}>
                   <span style={{ width: 88 }}>{row.label}</span>
@@ -588,13 +690,13 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                 {EQ_PRESETS.map((p) => (
-                  <button key={p.name} className="pill-btn" style={{ height: 28 }} onClick={() => invoke("mpv_set_eq_bands", { bands: p.bands })}>
+                  <button key={p.name} className="pill-btn" style={{ height: 28 }} onClick={() => applyEqBands(p.bands)}>
                     {p.name}
                   </button>
                 ))}
               </div>
               {EQ_LABELS.map((lbl, idx) => {
-                const val = snap?.eqBands?.[idx] ?? 0;
+                const val = snap?.eqBands?.[idx] ?? globalPrefs.eqBands[idx] ?? 0;
                 return (
                   <div key={lbl} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12 }}>
                     <span className="mono" style={{ width: 46 }}>{lbl}</span>
@@ -605,9 +707,9 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                       step={1}
                       value={val}
                       onChange={(e) => {
-                        const next = [...(snap?.eqBands ?? [0, 0, 0, 0, 0])];
+                        const next = [...(snap?.eqBands ?? globalPrefs.eqBands ?? [0, 0, 0, 0, 0])];
                         next[idx] = Number(e.target.value);
-                        invoke("mpv_set_eq_bands", { bands: next });
+                        applyEqBands(next);
                       }}
                       style={{ flex: 1, accentColor: "var(--accent)" }}
                     />
@@ -661,10 +763,25 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               <span>{"Mini Player"}</span>
             </button>
 
+            {isHttpStream && onDownloadStream && (
+              <button
+                className="pill-btn active"
+                style={{ height: 30 }}
+                onClick={() => {
+                  setModal("none");
+                  onDownloadStream(target, title);
+                  flashToast("\u0110\u00E3 chuy\u1EC3n sang h\u00E0ng \u0111\u1EE3i t\u1EA3i v\u1EC1");
+                }}
+              >
+                <Download size={13} />
+                <span>{"T\u1EA3i video n\u00E0y"}</span>
+              </button>
+            )}
+
             {(["fit", "zoom", "fill"] as const).map((m) => (
               <button
                 key={m}
-                className={`pill-btn ${(snap?.aspectMode ?? "fit") === m ? "active" : ""}`}
+                className={`pill-btn ${(snap?.aspectMode ?? globalPrefs.aspectMode) === m ? "active" : ""}`}
                 style={{ height: 30 }}
                 onClick={() => applyVideoFilters({ aspectMode: m })}
               >
@@ -675,18 +792,18 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
 
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
             <button
-              className={`pill-btn ${snap?.subVisible ? "active" : ""}`}
+              className={`pill-btn ${(snap?.subVisible ?? globalPrefs.subVisible) ? "active" : ""}`}
               style={{ height: 30 }}
               onClick={() =>
-                invoke("mpv_set_subtitle_style", {
-                  visible: !(snap?.subVisible ?? true),
-                  scale: snap?.subScale ?? 1.0,
-                  color: snap?.subColor ?? "#FFFFFF"
-                })
+                applySubtitleStyle(
+                  !(snap?.subVisible ?? globalPrefs.subVisible),
+                  snap?.subScale ?? globalPrefs.subScale,
+                  snap?.subColor ?? globalPrefs.subColor
+                )
               }
             >
               <Subtitles size={13} />
-              <span>{snap?.subVisible ? "Ph\u1EE5 \u0111\u1EC1: B\u1EACT" : "Ph\u1EE5 \u0111\u1EC1: T\u1EAET"}</span>
+              <span>{(snap?.subVisible ?? globalPrefs.subVisible) ? "Ph\u1EE5 \u0111\u1EC1: B\u1EACT" : "Ph\u1EE5 \u0111\u1EC1: T\u1EAET"}</span>
             </button>
 
             <button
@@ -696,7 +813,9 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                 const subPath = await invoke<string | null>("pick_subtitle_file");
                 if (subPath) {
                   await invoke("mpv_add_subtitle", { path: subPath });
-                  flashToast("\u0110\u00E3 n\u1EA1p ph\u1EE5 \u0111\u1EC1 ngo\u00E0i");
+                  onUpdatePerVideoPrefs(target, { externalSubPath: subPath });
+                  onUpdateGlobalPrefs({ subVisible: true });
+                  flashToast("\u0110\u00E3 n\u1EA1p & l\u01B0u ph\u1EE5 \u0111\u1EC1 ngo\u00E0i");
                 }
               }}
             >
@@ -706,16 +825,18 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
 
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10, paddingTop: 8, borderTop: "1px solid rgba(255,255,255,0.12)" }}>
             <button
-              className={`pill-btn ${snap?.audioDownmixStereo ? "active" : ""}`}
+              className={`pill-btn ${(snap?.audioDownmixStereo ?? globalPrefs.audioDownmixStereo) ? "active" : ""}`}
               style={{ height: 28, fontSize: 11.5 }}
               onClick={() => {
-                const next = !(snap?.audioDownmixStereo ?? true);
+                const next = !(snap?.audioDownmixStereo ?? globalPrefs.audioDownmixStereo);
+                setSnap((prev) => (prev ? { ...prev, audioDownmixStereo: next } : prev));
                 invoke("mpv_set_audio_downmix", { stereo: next });
+                onUpdateGlobalPrefs({ audioDownmixStereo: next });
                 flashToast(next ? "\u0110\u00E3 b\u1EADt tr\u1ED9n Stereo 2.0" : "\u00C2m thanh g\u1ED1c \u0111a k\u00EAnh");
               }}
             >
               <Volume2 size={13} />
-              <span>{snap?.audioDownmixStereo ? "Tr\u1ED9n Stereo 2.0: B\u1EACT" : "Tr\u1ED9n Stereo 2.0: T\u1EAET"}</span>
+              <span>{(snap?.audioDownmixStereo ?? globalPrefs.audioDownmixStereo) ? "Tr\u1ED9n Stereo 2.0: B\u1EACT" : "Tr\u1ED9n Stereo 2.0: T\u1EAET"}</span>
             </button>
 
             {(snap?.audioTracks ?? []).map((tr) => {
@@ -731,6 +852,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                   style={{ height: 28, fontSize: 11.5 }}
                   onClick={() => {
                     invoke("mpv_set_audio_track", { aid: tr.id });
+                    onUpdatePerVideoPrefs(target, { audioTrackId: tr.id });
                     flashToast(`\u00C2m thanh: ${labelParts.join(" ")}`);
                   }}
                 >
@@ -749,9 +871,9 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             ].map((sz) => (
               <button
                 key={sz.lbl}
-                className={`pill-btn ${Math.abs((snap?.subScale ?? 1) - sz.val) < 0.05 ? "active" : ""}`}
+                className={`pill-btn ${Math.abs((snap?.subScale ?? globalPrefs.subScale) - sz.val) < 0.05 ? "active" : ""}`}
                 style={{ height: 28 }}
-                onClick={() => invoke("mpv_set_subtitle_style", { visible: true, scale: sz.val, color: snap?.subColor ?? "#FFFFFF" })}
+                onClick={() => applySubtitleStyle(true, sz.val, snap?.subColor ?? globalPrefs.subColor)}
               >
                 {sz.lbl}
               </button>
@@ -763,9 +885,9 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             ].map((c) => (
               <button
                 key={c.col}
-                className={`pill-btn ${(snap?.subColor ?? "#FFFFFF") === c.col ? "active" : ""}`}
-                style={{ height: 28, color: (snap?.subColor ?? "#FFFFFF") === c.col ? "#fff" : c.col }}
-                onClick={() => invoke("mpv_set_subtitle_style", { visible: true, scale: snap?.subScale ?? 1.0, color: c.col })}
+                className={`pill-btn ${(snap?.subColor ?? globalPrefs.subColor) === c.col ? "active" : ""}`}
+                style={{ height: 28, color: (snap?.subColor ?? globalPrefs.subColor) === c.col ? "#fff" : c.col }}
+                onClick={() => applySubtitleStyle(true, snap?.subScale ?? globalPrefs.subScale, c.col)}
               >
                 {c.lbl}
               </button>

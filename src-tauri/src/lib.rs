@@ -1,12 +1,24 @@
 mod library;
 mod player;
+mod stream;
 mod updater;
 
+use library::file_ops::{
+    copy_video_file, create_folder, delete_video_file, get_file_details, move_video_file,
+    path_exists, rename_video_file, reveal_in_explorer, FileDetails,
+};
 use library::scanner::{
     load_persisted_state, save_persisted_state, scan_local_videos, AppPersistedState,
     LibraryScanResult,
 };
-use player::controller::{PlayerController, PlayerSnapshot};
+use player::controller::{PlaybackInitOptions, PlayerController, PlayerSnapshot};
+use stream::downloader::{
+    check_duplicate_stream, DuplicateCheckResult, StreamDownloadManager, StreamDownloadTask,
+};
+use stream::m3u::{
+    export_json_dialog, fetch_and_parse_m3u_url, import_json_dialog, parse_m3u_file,
+    pick_and_parse_m3u_file, IptvChannel, M3uFileLoadResult,
+};
 use tauri::{AppHandle, LogicalSize, Manager, State, WebviewWindow};
 use updater::ota::{OtaCheckResult, OtaDownloadStatus, OtaManager};
 
@@ -149,16 +161,140 @@ fn pick_folder() -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
+// --- File Manager Commands ---
+#[tauri::command]
+async fn fs_rename_file(old_path: String, new_name: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || rename_video_file(&old_path, &new_name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn fs_move_file(src_path: String, dest_dir: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || move_video_file(&src_path, &dest_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn fs_copy_file(src_path: String, dest_dir: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || copy_video_file(&src_path, &dest_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn fs_delete_file(path: String, permanent: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || delete_video_file(&path, permanent))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn fs_create_folder(parent_dir: String, folder_name: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || create_folder(&parent_dir, &folder_name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn fs_reveal_in_explorer(path: String) -> Result<(), String> {
+    reveal_in_explorer(&path)
+}
+
+#[tauri::command]
+async fn fs_get_file_details(path: String) -> Result<FileDetails, String> {
+    tauri::async_runtime::spawn_blocking(move || get_file_details(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn fs_path_exists(path: String) -> bool {
+    path_exists(&path)
+}
+
+// --- Stream & IPTV M3U Commands ---
+#[tauri::command]
+async fn stream_fetch_m3u_url(url: String) -> Result<Vec<IptvChannel>, String> {
+    fetch_and_parse_m3u_url(&url).await
+}
+
+#[tauri::command]
+async fn stream_pick_and_parse_m3u() -> Result<Option<M3uFileLoadResult>, String> {
+    tauri::async_runtime::spawn_blocking(pick_and_parse_m3u_file)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn stream_parse_m3u_file(path: String) -> Result<Vec<IptvChannel>, String> {
+    tauri::async_runtime::spawn_blocking(move || parse_m3u_file(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn stream_export_json(default_name: String, json_content: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || export_json_dialog(&default_name, &json_content))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn stream_import_json() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(import_json_dialog)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+// --- Stream Downloader Commands ---
+#[tauri::command]
+fn stream_check_duplicate(
+    url: String,
+    title: String,
+    known_path: Option<String>,
+) -> DuplicateCheckResult {
+    check_duplicate_stream(&url, &title, known_path)
+}
+
+#[tauri::command]
+fn stream_start_download(
+    mgr: State<'_, StreamDownloadManager>,
+    url: String,
+    title: String,
+    mode: String,
+) -> Result<String, String> {
+    mgr.start_download(url, title, mode)
+}
+
+#[tauri::command]
+fn stream_cancel_download(mgr: State<'_, StreamDownloadManager>, task_id: String) {
+    mgr.cancel_task(&task_id);
+}
+
+#[tauri::command]
+fn stream_list_downloads(mgr: State<'_, StreamDownloadManager>) -> Vec<StreamDownloadTask> {
+    mgr.list_tasks()
+}
+
+#[tauri::command]
+fn stream_clear_downloads(mgr: State<'_, StreamDownloadManager>) {
+    mgr.clear_finished();
+}
+
+// --- Player Commands ---
 #[tauri::command]
 async fn mpv_play(
     window: WebviewWindow,
     ctrl: State<'_, PlayerController>,
     target: String,
     start_sec: f64,
+    init_opts: Option<PlaybackInitOptions>,
 ) -> Result<(), String> {
     let wid = extract_win32_wid(&window)?;
     let c = ctrl.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.play_by_wid(wid, &target, start_sec))
+    tauri::async_runtime::spawn_blocking(move || c.play_by_wid(wid, &target, start_sec, init_opts))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -323,6 +459,7 @@ async fn mpv_get_snapshot(ctrl: State<'_, PlayerController>) -> Result<PlayerSna
         .map_err(|e| e.to_string())
 }
 
+// --- Window Commands ---
 #[tauri::command]
 fn win_minimize(window: WebviewWindow) {
     let _ = window.minimize();
@@ -362,6 +499,7 @@ fn win_close(window: WebviewWindow) {
     let _ = window.close();
 }
 
+// --- OTA Commands ---
 #[tauri::command]
 async fn ota_check_update(
     ota: State<'_, OtaManager>,
@@ -397,6 +535,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(PlayerController::default())
         .manage(OtaManager::default())
+        .manage(StreamDownloadManager::default())
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
                 apply_native_rounded_corners(&win);
@@ -418,6 +557,24 @@ pub fn run() {
             pick_video_file,
             pick_subtitle_file,
             pick_folder,
+            fs_rename_file,
+            fs_move_file,
+            fs_copy_file,
+            fs_delete_file,
+            fs_create_folder,
+            fs_reveal_in_explorer,
+            fs_get_file_details,
+            fs_path_exists,
+            stream_fetch_m3u_url,
+            stream_pick_and_parse_m3u,
+            stream_parse_m3u_file,
+            stream_export_json,
+            stream_import_json,
+            stream_check_duplicate,
+            stream_start_download,
+            stream_cancel_download,
+            stream_list_downloads,
+            stream_clear_downloads,
             mpv_play,
             mpv_stop,
             mpv_toggle_pause,

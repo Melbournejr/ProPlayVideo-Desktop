@@ -36,6 +36,56 @@ export interface WatchProgressEntry {
   updatedAtMs: number;
 }
 
+export interface GlobalPlayerPrefs {
+  volume: number;
+  audioDownmixStereo: boolean;
+  eqBands: number[];
+  subVisible: boolean;
+  subScale: number;
+  subColor: string;
+  aspectMode: string;
+}
+
+export interface PerVideoPrefs {
+  speed: number;
+  audioTrackId: number | null;
+  externalSubPath: string | null;
+  saturation: number;
+  contrast: number;
+  brightness: number;
+  mirror: boolean;
+  zoomPercent: number;
+}
+
+export interface PlaybackInitOptions extends GlobalPlayerPrefs, PerVideoPrefs {}
+
+export interface StreamEntry {
+  id: string;
+  url: string;
+  title: string;
+  pinned: boolean;
+  addedAtMs: number;
+  lastPlayedAtMs: number;
+  group: string;
+}
+
+export interface M3uSource {
+  id: string;
+  name: string;
+  sourceType: string;
+  location: string;
+  channelCount: number;
+  updatedAtMs: number;
+}
+
+export interface DownloadedStreamRecord {
+  url: string;
+  filePath: string;
+  fileName: string;
+  sizeBytes: number;
+  downloadedAtMs: number;
+}
+
 export interface AppPersistedState {
   themeEngine: ThemeEngineId;
   subVariant: string;
@@ -49,6 +99,12 @@ export interface AppPersistedState {
   positions: Record<string, WatchProgressEntry>;
   watchLater: string[];
   history: string[];
+  globalPrefs: GlobalPlayerPrefs;
+  videoPrefs: Record<string, PerVideoPrefs>;
+  streamHistory: StreamEntry[];
+  streamHistoryLimit: number;
+  m3uSources: M3uSource[];
+  downloadedStreams: Record<string, DownloadedStreamRecord>;
 }
 
 export interface AudioTrackInfo {
@@ -86,6 +142,53 @@ export interface PlayerSnapshot {
   eofReached: boolean;
   audioTracks: AudioTrackInfo[];
   audioDownmixStereo: boolean;
+}
+
+export interface FileDetails {
+  path: string;
+  fileName: string;
+  folderPath: string;
+  size: number;
+  extension: string;
+  modifiedMs: number;
+  exists: boolean;
+}
+
+export interface IptvChannel {
+  id: string;
+  name: string;
+  url: string;
+  group: string;
+  logo: string;
+}
+
+export interface M3uFileLoadResult {
+  path: string;
+  fileName: string;
+  channels: IptvChannel[];
+}
+
+export interface StreamDownloadTask {
+  id: string;
+  url: string;
+  title: string;
+  outputPath: string;
+  status: string;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  segmentsDone: number;
+  segmentsTotal: number;
+  speedText: string;
+  message: string;
+  error: string | null;
+}
+
+export interface DuplicateCheckResult {
+  isDuplicate: boolean;
+  layer: string;
+  existingPath: string;
+  suggestedName: string;
 }
 
 export interface OtaCheckResult {
