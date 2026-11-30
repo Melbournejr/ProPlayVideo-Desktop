@@ -284,3 +284,31 @@ export interface OtaDownloadStatus {
   message: string;
   error: string | null;
 }
+export interface VaultStatus {
+  initialized: boolean;
+  unlocked: boolean;
+  isDecoy: boolean;
+  hasDecoy: boolean;
+  autoLockOnMinimize: boolean;
+  itemCount: number;
+}
+
+export interface VaultItemView {
+  id: string;
+  name: string;
+  extension: string;
+  size: number;
+  addedAtMs: number;
+  streamUrl: string;
+}
+
+export interface VaultOpProgress {
+  active: boolean;
+  kind: string;
+  currentName: string;
+  doneCount: number;
+  totalCount: number;
+  percent: number;
+  message: string;
+  error: string | null;
+}

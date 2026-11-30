@@ -3,6 +3,7 @@ mod network;
 mod player;
 mod stream;
 mod updater;
+mod vault;
 
 use library::file_ops::{
     copy_video_file, create_folder, delete_video_file, get_file_details, move_video_file,
@@ -29,6 +30,7 @@ use stream::m3u::{
 };
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State, WebviewWindow};
 use updater::ota::{OtaCheckResult, OtaDownloadStatus, OtaManager};
+use vault::manager::{VaultItemView, VaultManager, VaultOpProgress, VaultStatus};
 
 fn extract_win32_wid(window: &WebviewWindow) -> Result<i64, String> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -169,6 +171,20 @@ fn pick_video_file() -> Option<String> {
         )
         .pick_file()
         .map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn pick_video_files() -> Vec<String> {
+    rfd::FileDialog::new()
+        .add_filter(
+            "Video",
+            &["mp4", "mkv", "webm", "mov", "avi", "ts", "m4v", "flv", "wmv"],
+        )
+        .pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect()
 }
 
 #[tauri::command]
@@ -391,6 +407,108 @@ async fn lan_refresh_library(
     custom_folders: Vec<String>,
 ) -> Result<LanServerStatus, String> {
     lan.refresh_videos(custom_folders).await
+}
+
+// --- Encrypted Vault Commands ---
+#[tauri::command]
+fn vault_get_status(vm: State<'_, VaultManager>) -> VaultStatus {
+    vm.get_status()
+}
+
+#[tauri::command]
+async fn vault_setup(
+    vm: State<'_, VaultManager>,
+    real_pin: String,
+    decoy_pin: Option<String>,
+) -> Result<VaultStatus, String> {
+    let v = vm.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || v.setup(real_pin, decoy_pin))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn vault_unlock(vm: State<'_, VaultManager>, pin: String) -> Result<VaultStatus, String> {
+    let v = vm.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || v.unlock(pin))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn vault_lock(
+    vm: State<'_, VaultManager>,
+    ctrl: State<'_, PlayerController>,
+) -> Result<VaultStatus, String> {
+    vm.lock();
+    let c = ctrl.inner().clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || c.stop_if_vault()).await;
+    Ok(vm.get_status())
+}
+
+#[tauri::command]
+fn vault_set_auto_lock(vm: State<'_, VaultManager>, enabled: bool) -> Result<VaultStatus, String> {
+    vm.set_auto_lock(enabled)
+}
+
+#[tauri::command]
+async fn vault_change_real_pin(
+    vm: State<'_, VaultManager>,
+    old_pin: String,
+    new_pin: String,
+) -> Result<(), String> {
+    let v = vm.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || v.change_real_pin(old_pin, new_pin))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn vault_set_decoy_pin(
+    vm: State<'_, VaultManager>,
+    new_decoy_pin: Option<String>,
+) -> Result<VaultStatus, String> {
+    let v = vm.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || v.set_decoy_pin(new_decoy_pin))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn vault_list_items(
+    vm: State<'_, VaultManager>,
+    cm: State<'_, CloudManager>,
+) -> Result<Vec<VaultItemView>, String> {
+    vm.list_items(cm.get_port())
+}
+
+#[tauri::command]
+fn vault_import_files(
+    vm: State<'_, VaultManager>,
+    paths: Vec<String>,
+    delete_original: bool,
+) -> Result<(), String> {
+    vm.start_import_files(paths, delete_original)
+}
+
+#[tauri::command]
+fn vault_export_item(
+    vm: State<'_, VaultManager>,
+    item_id: String,
+    dest_dir: String,
+    remove_from_vault: bool,
+) -> Result<(), String> {
+    vm.start_export_item(item_id, dest_dir, remove_from_vault)
+}
+
+#[tauri::command]
+fn vault_delete_item(vm: State<'_, VaultManager>, item_id: String) -> Result<(), String> {
+    vm.delete_item(&item_id)
+}
+
+#[tauri::command]
+fn vault_get_op_progress(vm: State<'_, VaultManager>) -> VaultOpProgress {
+    vm.get_op_progress()
 }
 
 // --- Player Commands ---
@@ -675,6 +793,7 @@ fn ota_cleanup_old(ota: State<'_, OtaManager>) -> u64 {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let cloud_mgr = CloudManager::default();
+    let vault_mgr = VaultManager::default();
     let initial_state = load_persisted_state();
     cloud_mgr.sync_accounts(initial_state.cloud_accounts);
 
@@ -683,9 +802,10 @@ pub fn run() {
         .manage(OtaManager::default())
         .manage(StreamDownloadManager::default())
         .manage(cloud_mgr.clone())
+        .manage(vault_mgr.clone())
         .manage(LanServerManager::default())
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                 let list: Vec<String> = paths
                     .iter()
                     .map(|p| p.to_string_lossy().to_string())
@@ -694,11 +814,25 @@ pub fn run() {
                     let _ = window.emit("native-file-drop", list);
                 }
             }
+            tauri::WindowEvent::Resized(_) => {
+                if window.is_minimized().unwrap_or(false) {
+                    let vm = window.state::<VaultManager>();
+                    if vm.should_auto_lock_on_minimize() && vm.lock() {
+                        let ctrl = window.state::<PlayerController>().inner().clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            ctrl.stop_if_vault();
+                        });
+                        let _ = window.emit("vault-auto-locked", ());
+                    }
+                }
+            }
+            _ => {}
         })
         .setup(move |app| {
             let cm = cloud_mgr.clone();
+            let vm = vault_mgr.clone();
             tauri::async_runtime::spawn(async move {
-                cm.start_proxy_server().await;
+                cm.start_proxy_server(vm).await;
             });
 
             if let Some(win) = app.get_webview_window("main") {
@@ -721,6 +855,7 @@ pub fn run() {
             clear_thumbnail_cache,
             scan_library,
             pick_video_file,
+            pick_video_files,
             pick_subtitle_file,
             pick_folder,
             fs_rename_file,
@@ -752,6 +887,18 @@ pub fn run() {
             lan_stop_server,
             lan_get_status,
             lan_refresh_library,
+            vault_get_status,
+            vault_setup,
+            vault_unlock,
+            vault_lock,
+            vault_set_auto_lock,
+            vault_change_real_pin,
+            vault_set_decoy_pin,
+            vault_list_items,
+            vault_import_files,
+            vault_export_item,
+            vault_delete_item,
+            vault_get_op_progress,
             mpv_play,
             mpv_stop,
             mpv_toggle_pause,

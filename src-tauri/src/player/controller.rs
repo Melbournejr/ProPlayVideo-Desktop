@@ -194,6 +194,7 @@ struct MpvStateInner {
     track_refresh_ticks: u32,
     pending_resume_sec: Option<f64>,
     pending_external_sub: Option<String>,
+    current_target: String,
 }
 
 impl Default for MpvStateInner {
@@ -222,6 +223,7 @@ impl Default for MpvStateInner {
             track_refresh_ticks: 0,
             pending_resume_sec: None,
             pending_external_sub: None,
+            current_target: String::new(),
         }
     }
 }
@@ -392,6 +394,7 @@ impl PlayerController {
         }
 
         inner.active = true;
+        inner.current_target = target.to_string();
         inner.ab_loop_a = None;
         inner.ab_loop_b = None;
         inner.saturation = sat;
@@ -443,6 +446,7 @@ impl PlayerController {
             let _ = mpv.set_string("start", "none");
         }
         inner.active = false;
+        inner.current_target.clear();
         inner.pending_resume_sec = None;
         inner.pending_external_sub = None;
         inner.cached_audio_tracks.clear();
@@ -459,6 +463,30 @@ impl PlayerController {
             cached.is_mini_player = false;
         }
         Ok(restore_size)
+    }
+
+    pub fn stop_if_vault(&self) -> bool {
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        if !inner.active || !inner.current_target.contains("/vault/stream/") {
+            return false;
+        }
+        if let Some(mpv) = &inner.mpv {
+            let _ = mpv.command(&["stop"]);
+            let _ = mpv.set_string("start", "none");
+        }
+        inner.active = false;
+        inner.current_target.clear();
+        inner.pending_resume_sec = None;
+        inner.pending_external_sub = None;
+        if let Ok(mut cached) = self.last_snapshot.lock() {
+            cached.active = false;
+            cached.is_playing = false;
+            cached.position_valid = false;
+        }
+        true
     }
 
     pub fn toggle_pause(&self) -> Result<bool, String> {

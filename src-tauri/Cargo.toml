@@ -1,6 +1,6 @@
 [package]
 name = "proplay-video-desktop"
-version = "1.0.4"
+version = "1.0.6"
 description = "Video Player Pro Desktop (Rust + Tauri v2 + libmpv D3D11)"
 authors = ["Melbournejr"]
 edition = "2021"
@@ -32,3 +32,6 @@ axum = "0.7"
 aes = "0.8"
 cbc = "0.1"
 cipher = { version = "0.4", features = ["block-padding"] }
+aes-gcm = "0.10"
+argon2 = "0.5"
+rand = "0.8"

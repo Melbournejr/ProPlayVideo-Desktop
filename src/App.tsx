@@ -28,6 +28,7 @@ import {
   Search,
   Server,
   Settings,
+  Shield,
   Sun,
   Trash2,
   Wifi,
@@ -48,6 +49,7 @@ import {
   StreamDownloadTask,
   StreamEntry,
   ThemeEngineId,
+  VaultItemView,
   VideoBookmark
 } from "./types";
 import {
@@ -61,8 +63,9 @@ import { formatSec } from "./components/SeekBar";
 import { VideoThumb } from "./components/VideoThumb";
 import { ResizeHandles } from "./components/ResizeHandles";
 import { StreamHub } from "./components/StreamHub";
+import { VaultView } from "./components/VaultView";
 
-type MainTab = "library" | "stream" | "settings";
+type MainTab = "library" | "stream" | "settings" | "vault";
 type LibraryFilter = "folders" | "watch_later" | "history";
 
 const DEFAULT_GLOBAL_PREFS: GlobalPlayerPrefs = {
@@ -152,6 +155,7 @@ export const App: React.FC = () => {
   // Multi-select states
   const [multiSelectMode, setMultiSelectMode] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const longPressTimerRef = useRef<number | null>(null);
 
   // Download tasks & completion tracking
   const [downloadTasks, setDownloadTasks] = useState<StreamDownloadTask[]>([]);
@@ -172,6 +176,7 @@ export const App: React.FC = () => {
     playlist: DesktopVideoItem[];
     index: number;
     startSec: number;
+    isVault?: boolean;
   } | null>(null);
 
   const stateRef = useRef(state);
@@ -372,10 +377,32 @@ export const App: React.FC = () => {
     };
   }, [findSavedPosSec, handleUpdateGlobalPrefs, handleUpdatePerVideoPrefs, showToast]);
 
-  // Global Ctrl+F search shortcut when browsing Library
+  // Listen for auto-lock from Rust when window is minimized
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listen("vault-auto-locked", () => {
+      setPlayerSession((cur) => (cur?.isVault ? null : cur));
+      setActiveTab((tab) => (tab === "vault" ? "library" : tab));
+      showToast("Kho B\u1EA3o M\u1EADt \u0111\u00E3 t\u1EF1 \u0111\u1ED9ng kh\u00F3a");
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [showToast]);
+
+  // Global Ctrl+F search & Ctrl+Shift+V hidden Vault shortcut
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (playerSessionRef.current) return;
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "v") {
+        e.preventDefault();
+        setActiveTab("vault");
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         setActiveTab("library");
@@ -695,12 +722,17 @@ export const App: React.FC = () => {
           perVideoPrefs={getPerVideoPrefs(playerSession.target)}
           bookmarks={getBookmarksFor(playerSession.target)}
           onUpdateGlobalPrefs={handleUpdateGlobalPrefs}
-          onUpdatePerVideoPrefs={handleUpdatePerVideoPrefs}
-          onUpdateBookmarks={handleUpdateBookmarks}
-          onProgressSave={handleProgressSave}
+          onUpdatePerVideoPrefs={(t, patch) => { if (!playerSession.isVault) handleUpdatePerVideoPrefs(t, patch); }}
+          onUpdateBookmarks={(t, nextList) => { if (!playerSession.isVault) handleUpdateBookmarks(t, nextList); }}
+          onProgressSave={(t, pos, dur) => { if (!playerSession.isVault) handleProgressSave(t, pos, dur); }}
           onSwitchIndex={(nextIdx) => {
             const nextVid = playerSession.playlist[nextIdx];
-            if (nextVid) openVideo(nextVid, playerSession.playlist);
+            if (!nextVid) return;
+            if (playerSession.isVault) {
+              setPlayerSession({ title: nextVid.displayName, target: nextVid.path, playlist: playerSession.playlist, index: nextIdx, startSec: 0, isVault: true });
+            } else {
+              openVideo(nextVid, playerSession.playlist);
+            }
           }}
           onDownloadStream={(u, t) => {
             requestDownload(u, t, "rename").catch(() => {});
@@ -716,6 +748,8 @@ export const App: React.FC = () => {
       ? "Stream & Kho M\u1EA1ng"
       : activeTab === "settings"
       ? "C\u00E0i \u0111\u1EB7t"
+      : activeTab === "vault"
+      ? "Kho B\u1EA3o M\u1EADt"
       : selectedFolderPath
       ? library.folders.find((f) => f.path === selectedFolderPath)?.name ?? "Th\u01B0 m\u1EE5c"
       : "Video Player Pro";
@@ -765,7 +799,32 @@ export const App: React.FC = () => {
           </div>
         ) : (
           <div className={`titlebar-title ${isPro ? "mono" : ""}`} data-tauri-drag-region>
-            {headerTitle}
+            <span
+              style={{ cursor: activeTab === "library" && !selectedFolderPath ? "pointer" : "default", display: "inline-block" }}
+              title={activeTab === "library" && !selectedFolderPath ? "Nh\u1EA5n gi\u1EEF \u0111\u1EC3 m\u1EDF Kho B\u1EA3o M\u1EADt (Ctrl+Shift+V)" : undefined}
+              onMouseDown={(e) => {
+                if (activeTab !== "library" || selectedFolderPath) return;
+                e.stopPropagation();
+                if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
+                longPressTimerRef.current = window.setTimeout(() => {
+                  setActiveTab("vault");
+                }, 650);
+              }}
+              onMouseUp={() => {
+                if (longPressTimerRef.current) {
+                  window.clearTimeout(longPressTimerRef.current);
+                  longPressTimerRef.current = null;
+                }
+              }}
+              onMouseLeave={() => {
+                if (longPressTimerRef.current) {
+                  window.clearTimeout(longPressTimerRef.current);
+                  longPressTimerRef.current = null;
+                }
+              }}
+            >
+              {headerTitle}
+            </span>
           </div>
         )}
 
@@ -1389,6 +1448,36 @@ export const App: React.FC = () => {
           />
         )}
 
+        {/* TAB 4 (HIDDEN): KHO BẢO MẬT (AES-256-GCM + DECOY PIN) */}
+        {activeTab === "vault" && (
+          <VaultView
+            isPro={isPro}
+            onPlayVaultVideo={(item: VaultItemView, allItems: VaultItemView[]) => {
+              const playlist: DesktopVideoItem[] = allItems.map((it) => ({
+                id: it.id,
+                displayName: it.name,
+                path: it.streamUrl,
+                folder: "Vault",
+                folderPath: "Vault",
+                size: it.size,
+                extension: it.extension,
+                modifiedMs: it.addedAtMs
+              }));
+              const idx = playlist.findIndex((p) => p.id === item.id);
+              setPlayerSession({
+                title: item.name,
+                target: item.streamUrl,
+                playlist,
+                index: idx >= 0 ? idx : 0,
+                startSec: 0,
+                isVault: true
+              });
+            }}
+            onLibraryChanged={() => refreshLibrary(state.customFolders)}
+            onClose={() => setActiveTab("library")}
+          />
+        )}
+
         {/* TAB 3: CÀI ĐẶT */}
         {activeTab === "settings" && (
           <div style={{ maxWidth: 780, margin: "0 auto", display: "flex", flexDirection: "column", gap: 14 }}>
@@ -1524,6 +1613,20 @@ export const App: React.FC = () => {
                   <span>{"D\u1ECDn cache Thumbnail"}</span>
                 </button>
               </div>
+            </div>
+
+            {/* Thẻ Kho Bảo Mật (AES-256-GCM + Decoy PIN) */}
+            <div className="media-card" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 10 }} onClick={() => setActiveTab("vault")}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <Shield size={18} color="var(--accent)" />
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>{"Kho B\u1EA3o M\u1EADt (AES-256-GCM & Decoy PIN)"}</div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                    {"M\u1EDF nhanh: Nh\u1EA5n gi\u1EEF ch\u1EEF 'Video Player Pro' tr\u00EAn thanh ti\u00EAu \u0111\u1EC1 ho\u1EB7c b\u1EA5m Ctrl+Shift+V"}
+                  </div>
+                </div>
+              </div>
+              <button className="pill-btn active" style={{ height: 32 }}>{"M\u1EDF Kho"}</button>
             </div>
 
             {/* Local LAN Server Card */}
@@ -2117,16 +2220,16 @@ export const App: React.FC = () => {
 
       {/* Floating Bottom Dock */}
       <div className="floating-dock optical-glass">
-        <button className={`dock-item ${activeTab === "library" ? "active" : ""}`} onClick={() => setActiveTab("library")}>
+        <button className={`dock-item ${activeTab === "library" ? "active" : ""}`} onClick={() => { if (activeTab === "vault") invoke("vault_lock").catch(() => {}); setActiveTab("library"); }}>
           <Film size={16} />
           <span>{"Th\u01B0 vi\u1EC7n"}</span>
         </button>
-        <button className={`dock-item ${activeTab === "stream" ? "active" : ""}`} onClick={() => setActiveTab("stream")}>
+        <button className={`dock-item ${activeTab === "stream" ? "active" : ""}`} onClick={() => { if (activeTab === "vault") invoke("vault_lock").catch(() => {}); setActiveTab("stream"); }}>
           <Globe size={16} />
           <span>{"Stream"}</span>
           {activeDlCount > 0 && <span className="dock-badge">{activeDlCount}</span>}
         </button>
-        <button className={`dock-item ${activeTab === "settings" ? "active" : ""}`} onClick={() => setActiveTab("settings")}>
+        <button className={`dock-item ${activeTab === "settings" ? "active" : ""}`} onClick={() => { if (activeTab === "vault") invoke("vault_lock").catch(() => {}); setActiveTab("settings"); }}>
           <Settings size={16} />
           <span>{"C\u00E0i \u0111\u1EB7t"}</span>
         </button>

@@ -1,4 +1,5 @@
 use crate::library::scanner::{load_persisted_state, save_persisted_state, CloudAccount};
+use crate::vault::manager::VaultManager;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State as AxumState};
 use axum::http::{HeaderMap, StatusCode};
@@ -23,7 +24,7 @@ pub struct PendingOAuthSession {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OAuthPollResult {
-    pub status: String, // idle | pending | success | error
+    pub status: String,
     pub message: String,
     pub account: Option<CloudAccount>,
 }
@@ -34,6 +35,12 @@ pub struct CloudManager {
     pub accounts: Arc<Mutex<Vec<CloudAccount>>>,
     pub pending_oauth: Arc<Mutex<Option<PendingOAuthSession>>>,
     pub oauth_poll: Arc<Mutex<OAuthPollResult>>,
+}
+
+#[derive(Clone)]
+pub struct ProxyState {
+    pub cloud: CloudManager,
+    pub vault: VaultManager,
 }
 
 impl Default for CloudManager {
@@ -137,7 +144,7 @@ impl CloudManager {
         res
     }
 
-    pub async fn start_proxy_server(&self) {
+    pub async fn start_proxy_server(&self, vault: VaultManager) {
         let listener = match tokio::net::TcpListener::bind("127.0.0.1:18765").await {
             Ok(l) => l,
             Err(_) => match tokio::net::TcpListener::bind("127.0.0.1:0").await {
@@ -149,12 +156,21 @@ impl CloudManager {
             self.port.store(addr.port(), Ordering::Relaxed);
         }
 
+        let state = ProxyState {
+            cloud: self.clone(),
+            vault,
+        };
+
         let app = Router::new()
             .route("/oauth2/callback", get(handle_oauth_callback))
             .route("/cloud/gdrive-public/:file_id", get(handle_gdrive_public))
             .route("/cloud/gdrive/:account_id/:file_id", get(handle_gdrive_private))
             .route("/cloud/webdav/:account_id", get(handle_webdav_stream))
-            .with_state(self.clone());
+            .route(
+                "/vault/stream/:token/:item_id",
+                get(crate::vault::stream::handle_vault_stream),
+            )
+            .with_state(state);
 
         let _ = axum::serve(listener, app).await;
     }
@@ -213,9 +229,10 @@ struct OAuthCallbackQuery {
 }
 
 async fn handle_oauth_callback(
-    AxumState(mgr): AxumState<CloudManager>,
+    AxumState(state): AxumState<ProxyState>,
     Query(q): Query<OAuthCallbackQuery>,
 ) -> Html<String> {
+    let mgr = state.cloud;
     if let Some(err) = q.error {
         if let Ok(mut p) = mgr.oauth_poll.lock() {
             *p = OAuthPollResult {
@@ -442,10 +459,11 @@ async fn handle_gdrive_public(
 }
 
 async fn handle_gdrive_private(
-    AxumState(mgr): AxumState<CloudManager>,
+    AxumState(state): AxumState<ProxyState>,
     AxumPath((account_id, file_id)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
+    let mgr = state.cloud;
     let Some(acc) = mgr.get_account(&account_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -502,12 +520,12 @@ struct WebDavStreamQuery {
 }
 
 async fn handle_webdav_stream(
-    AxumState(mgr): AxumState<CloudManager>,
+    AxumState(state): AxumState<ProxyState>,
     AxumPath(account_id): AxumPath<String>,
     Query(q): Query<WebDavStreamQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(acc) = mgr.get_account(&account_id) else {
+    let Some(acc) = state.cloud.get_account(&account_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let client = match reqwest::Client::builder()
