@@ -149,6 +149,19 @@ pub fn yt_dlp_bin_path() -> PathBuf {
     }
 }
 
+pub fn deno_bin_path() -> PathBuf {
+    let dir = app_data_dir().join("bin");
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "windows")]
+    {
+        dir.join("deno.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        dir.join("deno")
+    }
+}
+
 fn new_hidden_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
@@ -158,6 +171,40 @@ fn new_hidden_command(program: &Path) -> Command {
         cmd.creation_flags(0x08000000);
     }
     cmd
+}
+
+fn resolve_js_runtime_arg() -> Option<String> {
+    let local_deno = deno_bin_path();
+    if local_deno.exists() {
+        return Some(format!("deno:{}", local_deno.to_string_lossy()));
+    }
+    for (name, bin) in [("deno", "deno"), ("node", "node")] {
+        let ok = new_hidden_command(Path::new(bin))
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+fn attach_bin_path_and_js_runtime(cmd: &mut Command) {
+    if let Some(bin_dir) = yt_dlp_bin_path().parent() {
+        let cur_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin_dir.to_path_buf()];
+        paths.extend(std::env::split_paths(&cur_path));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+    if let Some(js_rt) = resolve_js_runtime_arg() {
+        cmd.args(["--js-runtimes", &js_rt, "--remote-components", "ejs:github"]);
+    }
 }
 
 fn check_ffmpeg_available() -> bool {
@@ -603,24 +650,33 @@ fn parse_innertube_player(root: &Value, video_id: &str, client_ua: &str) -> Opti
 }
 
 async fn probe_stream_bytes(client: &reqwest::Client, url: &str, ua: &str) -> bool {
-    if url.contains(".m3u8") || url.contains("manifest/hls") {
-        return true;
-    }
-    let Ok(resp) = client
+    let is_hls = url.contains(".m3u8") || url.contains("manifest/hls");
+    let mut req = client
         .get(url)
         .header("User-Agent", ua)
-        .header("Range", "bytes=0-16383")
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await
-    else {
+        .timeout(Duration::from_secs(6));
+    if !is_hls {
+        req = req.header("Range", "bytes=0-16383");
+    }
+    let Ok(resp) = req.send().await else {
         return false;
     };
     let code = resp.status().as_u16();
     if code != 200 && code != 206 {
         return false;
     }
-    resp.bytes().await.map(|b| !b.is_empty()).unwrap_or(false)
+    match resp.bytes().await {
+        Ok(b) if !b.is_empty() => {
+            if is_hls {
+                std::str::from_utf8(&b)
+                    .map(|s| s.contains("#EXTM3U"))
+                    .unwrap_or(false)
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
 }
 
 async fn innertube_resolve_player(
@@ -668,27 +724,6 @@ async fn innertube_resolve_player(
                         "deviceModel": "iPhone16,2",
                         "osName": "iPhone",
                         "osVersion": "18.3.2.22D82",
-                        "hl": "vi",
-                        "gl": "VN"
-                    }
-                },
-                "videoId": video_id,
-                "contentCheckOk": true,
-                "racyCheckOk": true
-            }),
-        ),
-        (
-            "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip",
-            "3",
-            "19.44.38",
-            serde_json::json!({
-                "context": {
-                    "client": {
-                        "clientName": "ANDROID",
-                        "clientVersion": "19.44.38",
-                        "androidSdkVersion": 34,
-                        "osName": "Android",
-                        "osVersion": "14",
                         "hl": "vi",
                         "gl": "VN"
                     }
@@ -918,6 +953,7 @@ fn run_yt_dlp_json(args: &[&str], use_cookies: bool) -> Result<String, String> {
 
     let cookie_guard = TempCookieGuard::new(use_cookies);
     let mut cmd = new_hidden_command(&bin);
+    attach_bin_path_and_js_runtime(&mut cmd);
     cmd.args(["--no-warnings", "--force-ipv4", "--socket-timeout", "15"]);
     if let Some(ref tmp_cookie) = cookie_guard.path {
         cmd.arg("--cookies").arg(tmp_cookie);
@@ -1003,7 +1039,7 @@ fn parse_resolved_video(json_text: &str, sponsor_segments: Vec<SponsorSegment>) 
             let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
             let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
             let protocol = f.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
-            if ext == "mhtml" || protocol.contains("storyboard") {
+            if ext == "mhtml" || protocol == "mhtml" || protocol.contains("storyboard") {
                 continue;
             }
 
@@ -1023,7 +1059,7 @@ fn parse_resolved_video(json_text: &str, sponsor_segments: Vec<SponsorSegment>) 
                     score += 25.0;
                 }
                 if protocol == "https" {
-                    score += 100.0;
+                    score += 500.0;
                 }
                 if score > best_audio_score {
                     best_audio_score = score;
@@ -1099,7 +1135,7 @@ fn parse_resolved_video(json_text: &str, sponsor_segments: Vec<SponsorSegment>) 
             .get("url")
             .or_else(|| root.get("manifest_url"))
             .and_then(|v| v.as_str())
-            .filter(|u| u.starts_with("http"))
+            .filter(|u| u.starts_with("http") && !u.contains("storyboard"))
         {
             qualities.push(YtQualityOption {
                 height: 720,
@@ -1114,7 +1150,14 @@ fn parse_resolved_video(json_text: &str, sponsor_segments: Vec<SponsorSegment>) 
     }
 
     if qualities.is_empty() {
-        return Err("Kh\u{00F4}ng t\u{00EC}m th\u{1EA5}y lu\u{1ED3}ng video kh\u{1EA3} d\u{1EE5}ng cho li\u{00EA}n k\u{1EBF}t n\u{00E0}y".to_string());
+        let hint = if resolve_js_runtime_arg().is_none() {
+            " (Thi\u{1EBF}u Deno JS runtime - h\u{00E3}y b\u{1EA5}m 'C\u{1EAD}p nh\u{1EAD}t yt-dlp' \u{0111}\u{1EC3} t\u{1EF1} c\u{00E0}i Deno)"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "Kh\u{00F4}ng t\u{00EC}m th\u{1EA5}y lu\u{1ED3}ng video kh\u{1EA3} d\u{1EE5}ng cho li\u{00EA}n k\u{1EBF}t n\u{00E0}y{hint}"
+        ));
     }
 
     let mut subtitles: Vec<YtSubtitleTrack> = Vec::new();
@@ -1225,9 +1268,17 @@ impl YouTubeManager {
             cached_ff
         };
 
+        let display_version = if version.is_empty() {
+            String::new()
+        } else if deno_bin_path().exists() {
+            format!("{version} + Deno")
+        } else {
+            version
+        };
+
         YtEngineStatus {
             installed,
-            version,
+            version: display_version,
             updating,
             percent,
             message,
@@ -1240,7 +1291,7 @@ impl YouTubeManager {
         {
             let mut eng = self.engine.lock().unwrap();
             if eng.updating {
-                return Err("\u{0110}ang t\u{1EA3}i yt-dlp...".to_string());
+                return Err("\u{0110}ang t\u{1EA3}i yt-dlp & Deno...".to_string());
             }
             eng.updating = true;
             eng.percent = 0;
@@ -1249,14 +1300,14 @@ impl YouTubeManager {
 
         let mgr = self.clone();
         tauri::async_runtime::spawn(async move {
-            let res = mgr.run_download_yt_dlp(mirror_index).await;
+            let res = mgr.run_download_yt_dlp_and_deno(mirror_index).await;
             let mut eng = mgr.engine.lock().unwrap();
             eng.updating = false;
             match res {
                 Ok(ver) => {
                     eng.percent = 100;
                     eng.cached_version = ver.clone();
-                    eng.message = format!("\u{0110}\u{00E3} s\u{1EB5}n s\u{00E0}ng yt-dlp {ver}");
+                    eng.message = format!("\u{0110}\u{00E3} s\u{1EB5}n s\u{00E0}ng yt-dlp {ver} + Deno");
                 }
                 Err(err) => {
                     eng.message = format!("L\u{1ED7}i t\u{1EA3}i yt-dlp: {err}");
@@ -1266,23 +1317,27 @@ impl YouTubeManager {
         Ok(())
     }
 
-    async fn run_download_yt_dlp(&self, mirror_index: u8) -> Result<String, String> {
-        let raw_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-        let dl_url = apply_mirror(raw_url, mirror_index);
+    async fn download_to_file(
+        &self,
+        url: &str,
+        dest: &Path,
+        label: &str,
+        pct_base: i32,
+        pct_span: i32,
+    ) -> Result<(), String> {
         let client = reqwest::Client::builder()
             .user_agent("VideoPlayerProDesktop/1.0")
             .connect_timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| e.to_string())?;
 
-        let resp = client.get(&dl_url).send().await.map_err(|e| e.to_string())?;
+        let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status()));
         }
 
         let total = resp.content_length().unwrap_or(0);
-        let target = yt_dlp_bin_path();
-        let part = PathBuf::from(format!("{}.part", target.to_string_lossy()));
+        let part = PathBuf::from(format!("{}.part", dest.to_string_lossy()));
         let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
         let mut stream = resp.bytes_stream();
         let mut downloaded: u64 = 0;
@@ -1295,15 +1350,16 @@ impl YouTubeManager {
 
             if last_tick.elapsed() >= Duration::from_millis(200) {
                 last_tick = Instant::now();
-                let pct = if total > 0 {
-                    ((downloaded * 100) / total).min(99) as i32
+                let frac = if total > 0 {
+                    (downloaded as f64 / total as f64).min(0.99)
                 } else {
-                    50
+                    0.5
                 };
+                let pct = pct_base + (frac * pct_span as f64) as i32;
                 if let Ok(mut eng) = self.engine.lock() {
-                    eng.percent = pct;
+                    eng.percent = pct.min(99);
                     eng.message = format!(
-                        "\u{0110}ang t\u{1EA3}i yt-dlp.exe: {:.1} MB{}",
+                        "\u{0110}ang t\u{1EA3}i {label}: {:.1} MB{}",
                         downloaded as f64 / (1024.0 * 1024.0),
                         if total > 0 {
                             format!(" / {:.1} MB", total as f64 / (1024.0 * 1024.0))
@@ -1317,10 +1373,64 @@ impl YouTubeManager {
         file.flush().map_err(|e| e.to_string())?;
         drop(file);
 
-        if target.exists() {
-            let _ = std::fs::remove_file(&target);
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
         }
-        std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
+        std::fs::rename(&part, dest).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn run_download_yt_dlp_and_deno(&self, mirror_index: u8) -> Result<String, String> {
+        let need_deno = !deno_bin_path().exists();
+        let raw_yt = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+        let dl_yt = apply_mirror(raw_yt, mirror_index);
+        let yt_target = yt_dlp_bin_path();
+        self.download_to_file(
+            &dl_yt,
+            &yt_target,
+            "yt-dlp.exe",
+            0,
+            if need_deno { 45 } else { 95 },
+        )
+        .await?;
+
+        #[cfg(target_os = "windows")]
+        if need_deno {
+            let raw_deno =
+                "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
+            let dl_deno = apply_mirror(raw_deno, mirror_index);
+            let bin_dir = app_data_dir().join("bin");
+            let zip_path = bin_dir.join("deno.zip");
+            self.download_to_file(&dl_deno, &zip_path, "Deno JS Runtime", 45, 48)
+                .await?;
+
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.percent = 95;
+                eng.message = "\u{0110}ang gi\u{1EA3}i n\u{00E9}n Deno JS Runtime...".to_string();
+            }
+
+            let z_esc = zip_path.to_string_lossy().replace('\'', "''");
+            let d_esc = bin_dir.to_string_lossy().replace('\'', "''");
+            let unzip_ok = tauri::async_runtime::spawn_blocking(move || {
+                new_hidden_command(Path::new("powershell.exe"))
+                    .args([
+                        "-NoProfile",
+                        "-Command",
+                        &format!(
+                            "Expand-Archive -LiteralPath '{z_esc}' -DestinationPath '{d_esc}' -Force"
+                        ),
+                    ])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            let _ = std::fs::remove_file(&zip_path);
+            if !unzip_ok || !deno_bin_path().exists() {
+                return Err("Gi\u{1EA3}i n\u{00E9}n deno.zip th\u{1EA5}t b\u{1EA1}i".to_string());
+            }
+        }
 
         let ver = tauri::async_runtime::spawn_blocking(read_yt_dlp_version)
             .await
@@ -1462,12 +1572,75 @@ impl YouTubeManager {
             }
         }
 
-        // 2. Tang 1: InnerTube ANDROID_VR/IOS/ANDROID dung CHUNG IPv4 Client voi Local Proxy (~0.5s, vuot bot check)
+        let use_cookies = is_logged_in();
+
+        // 2. Neu da dang nhap Google -> uu tien yt-dlp + TempCookieGuard + Deno (EJS) song song SponsorBlock
+        if use_cookies {
+            let clean_for_dlp = clean.clone();
+            let dlp_fut = tauri::async_runtime::spawn_blocking(move || {
+                let first = run_yt_dlp_json(
+                    &[
+                        "-J",
+                        "--skip-download",
+                        "--no-playlist",
+                        "--extractor-args",
+                        "youtube:player_client=web,tv,web_safari;skip=translated_subs",
+                        &clean_for_dlp,
+                    ],
+                    true,
+                );
+                match first {
+                    Ok(json_str) => match parse_resolved_video(&json_str, Vec::new()) {
+                        Ok(res) => Ok(res),
+                        Err(e1) => {
+                            let second = run_yt_dlp_json(
+                                &[
+                                    "-J",
+                                    "--skip-download",
+                                    "--no-playlist",
+                                    "--extractor-args",
+                                    "youtube:skip=translated_subs",
+                                    &clean_for_dlp,
+                                ],
+                                true,
+                            )?;
+                            parse_resolved_video(&second, Vec::new()).map_err(|_| e1)
+                        }
+                    },
+                    Err(e1) => Err(e1),
+                }
+            });
+            let sb_fut = fetch_sponsor_segments(&vid_id);
+            let (dlp_res, sponsor_segs) = tokio::join!(dlp_fut, sb_fut);
+
+            if let Ok(Ok(mut resolved)) = dlp_res {
+                resolved.sponsor_segments = sponsor_segs;
+                rewrite_urls_through_local_proxy(cm, &mut resolved);
+                if !resolved.is_live && !resolved.id.is_empty() {
+                    if let Ok(mut cache) = self.resolve_cache.lock() {
+                        if cache.len() > 80 {
+                            cache.clear();
+                        }
+                        cache.insert(resolved.id.clone(), (Instant::now(), resolved.clone()));
+                    }
+                }
+                return Ok(resolved);
+            } else if let Ok(Err(auth_err)) = dlp_res {
+                // Thu cuu bang InnerTube co xac thuc that truoc khi bao loi goc
+                if let Some(mut resolved) = innertube_resolve_player(&cm.ipv4_client, &vid_id).await {
+                    resolved.sponsor_segments = sponsor_segs;
+                    rewrite_urls_through_local_proxy(cm, &mut resolved);
+                    return Ok(resolved);
+                }
+                return Err(auth_err);
+            }
+        }
+
+        // 3. Che do khach: InnerTube co probe that -> fallback yt-dlp + Deno
         let (it_res, sponsor_segs) = tokio::join!(
             innertube_resolve_player(&cm.ipv4_client, &vid_id),
             fetch_sponsor_segments(&vid_id)
         );
-
         if let Some(mut resolved) = it_res {
             resolved.sponsor_segments = sponsor_segs;
             rewrite_urls_through_local_proxy(cm, &mut resolved);
@@ -1482,47 +1655,19 @@ impl YouTubeManager {
             return Ok(resolved);
         }
 
-        // 3. Tang 2 (du phong cho video rieng tu/18+): yt-dlp.exe + TempCookieGuard + Local Proxy
-        let use_cookies = is_logged_in();
         let clean_for_dlp = clean.clone();
         let json_text = tauri::async_runtime::spawn_blocking(move || {
-            let mut auth_err: Option<String> = None;
-            if use_cookies {
-                match run_yt_dlp_json(
-                    &[
-                        "-J",
-                        "--skip-download",
-                        "--no-playlist",
-                        "--extractor-args",
-                        "youtube:player_client=android_vr,ios,tv,web_safari;skip=translated_subs",
-                        &clean_for_dlp,
-                    ],
-                    true,
-                ) {
-                    Ok(out) => return Ok(out),
-                    Err(e) => auth_err = Some(e),
-                }
-            }
-            match run_yt_dlp_json(
+            run_yt_dlp_json(
                 &[
                     "-J",
                     "--skip-download",
                     "--no-playlist",
                     "--extractor-args",
-                    "youtube:player_client=android_vr,ios,tv_simply;skip=translated_subs",
+                    "youtube:skip=translated_subs",
                     &clean_for_dlp,
                 ],
                 false,
-            ) {
-                Ok(out) => Ok(out),
-                Err(guest_err) => {
-                    if let Some(ae) = auth_err {
-                        Err(format!("Auth: {ae} | Guest: {guest_err}"))
-                    } else {
-                        Err(guest_err)
-                    }
-                }
-            }
+            )
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -1646,6 +1791,7 @@ impl YouTubeManager {
 
             let cookie_guard = TempCookieGuard::new(!incognito);
             let mut cmd = new_hidden_command(&bin);
+            attach_bin_path_and_js_runtime(&mut cmd);
             cmd.args([
                 "--no-playlist",
                 "--newline",
@@ -1653,12 +1799,6 @@ impl YouTubeManager {
                 "--force-ipv4",
                 "--socket-timeout",
                 "20",
-                "--extractor-args",
-                if incognito {
-                    "youtube:player_client=android_vr,ios,tv_simply"
-                } else {
-                    "youtube:player_client=android_vr,ios,tv,web_safari"
-                },
                 "-f",
                 fmt_spec,
                 "-o",
