@@ -109,11 +109,12 @@ pub fn capture_login_cookies_from_window(
         let Ok(parsed) = Url::parse(raw_url) else {
             continue;
         };
+        let fallback_host = parsed.host_str().unwrap_or("youtube.com").to_string();
         if let Ok(cookies) = win.cookies_for_url(parsed) {
             for c in cookies {
                 let raw_dom = c
                     .domain()
-                    .unwrap_or("youtube.com")
+                    .unwrap_or(fallback_host.as_str())
                     .trim()
                     .trim_start_matches('.');
                 if raw_dom.is_empty() {

@@ -1,4 +1,5 @@
 use crate::library::scanner::{app_data_dir, YtVideoCard};
+use crate::network::cloud_proxy::CloudManager;
 use crate::stream::downloader::download_dir;
 use crate::youtube::auth::{is_logged_in, repair_saved_cookies_if_needed, yt_cookies_path};
 use futures_util::StreamExt;
@@ -100,7 +101,6 @@ pub struct YouTubeManager {
     resolve_cache: Arc<Mutex<HashMap<String, (Instant, YtResolvedVideo)>>>,
 }
 
-/// Ban sao tam cho yt_cookies.txt de yt-dlp khong bao gio ghi de lam hong tep cookie goc
 struct TempCookieGuard {
     path: Option<PathBuf>,
 }
@@ -362,6 +362,419 @@ fn format_quality_label(height: u32, is_live: bool) -> String {
     }
 }
 
+fn parse_innertube_player(root: &Value, video_id: &str, client_ua: &str) -> Option<YtResolvedVideo> {
+    let status = root
+        .get("playabilityStatus")
+        .and_then(|p| p.get("status"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    if status != "OK" {
+        return None;
+    }
+
+    let details = root.get("videoDetails")?;
+    let title = details
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("YouTube Video")
+        .to_string();
+    let channel = details
+        .get("author")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let duration_sec = details
+        .get("lengthSeconds")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let is_live = details
+        .get("isLive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || (details
+            .get("isLiveContent")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && duration_sec <= 0.0);
+    let thumbnail = details
+        .get("thumbnail")
+        .and_then(|t| t.get("thumbnails"))
+        .and_then(|a| a.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(|u| u.as_str())
+        .filter(|u| u.starts_with("http"))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+
+    let sd = root.get("streamingData")?;
+    let mut best_audio_url: Option<String> = None;
+    let mut best_audio_score: f64 = -1_000_000_000.0;
+    let mut video_only_map: BTreeMap<u32, (f64, YtQualityOption)> = BTreeMap::new();
+    let mut muxed_map: BTreeMap<u32, (f64, YtQualityOption)> = BTreeMap::new();
+
+    if let Some(adaptive) = sd.get("adaptiveFormats").and_then(|v| v.as_array()) {
+        for f in adaptive {
+            let Some(url) = f.get("url").and_then(|v| v.as_str()).filter(|u| u.starts_with("http")) else {
+                continue;
+            };
+            let mime = f
+                .get("mimeType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let bitrate = f
+                .get("averageBitrate")
+                .or_else(|| f.get("bitrate"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+
+            if mime.starts_with("audio/") {
+                let mut score = bitrate / 1000.0;
+                if mime.contains("audio/mp4") || mime.contains("mp4a") {
+                    score += 40.0;
+                } else if mime.contains("opus") {
+                    score += 25.0;
+                }
+                if let Some(track) = f.get("audioTrack") {
+                    let is_def = track
+                        .get("audioIsDefault")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(true);
+                    if !is_def {
+                        score -= 500_000.0;
+                    }
+                }
+                if score > best_audio_score {
+                    best_audio_score = score;
+                    best_audio_url = Some(url.to_string());
+                }
+            } else if mime.starts_with("video/") && !is_live {
+                let height = f.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                if height < 240 {
+                    continue;
+                }
+                let fps = f.get("fps").and_then(|v| v.as_f64()).unwrap_or(30.0).round() as u32;
+                let ext = if mime.contains("webm") {
+                    "webm".to_string()
+                } else {
+                    "mp4".to_string()
+                };
+                let mut score = bitrate / 1000.0;
+                if mime.contains("avc1") || mime.contains("vp9") {
+                    score += 1500.0;
+                }
+                if fps >= 50 {
+                    score += 300.0;
+                }
+                let entry = YtQualityOption {
+                    height,
+                    label: format_quality_label(height, false),
+                    video_url: url.to_string(),
+                    audio_url: None,
+                    user_agent: Some(client_ua.to_string()),
+                    fps,
+                    ext,
+                };
+                match video_only_map.get(&height) {
+                    Some((old_s, _)) if *old_s >= score => {}
+                    _ => {
+                        video_only_map.insert(height, (score, entry));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(muxed) = sd.get("formats").and_then(|v| v.as_array()) {
+        for f in muxed {
+            let Some(url) = f.get("url").and_then(|v| v.as_str()).filter(|u| u.starts_with("http")) else {
+                continue;
+            };
+            let height = f.get("height").and_then(|v| v.as_u64()).unwrap_or(720) as u32;
+            let fps = f.get("fps").and_then(|v| v.as_f64()).unwrap_or(30.0).round() as u32;
+            let bitrate = f.get("bitrate").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let entry = YtQualityOption {
+                height,
+                label: format_quality_label(height, is_live),
+                video_url: url.to_string(),
+                audio_url: None,
+                user_agent: Some(client_ua.to_string()),
+                fps,
+                ext: "mp4".to_string(),
+            };
+            match muxed_map.get(&height) {
+                Some((old_s, _)) if *old_s >= bitrate => {}
+                _ => {
+                    muxed_map.insert(height, (bitrate, entry));
+                }
+            }
+        }
+    }
+
+    let mut qualities: Vec<YtQualityOption> = Vec::new();
+    if let Some(ref aurl) = best_audio_url {
+        for (_, (_, mut q)) in video_only_map.into_iter().rev() {
+            q.audio_url = Some(aurl.clone());
+            qualities.push(q);
+        }
+    }
+    for (h, (_, q)) in muxed_map.into_iter().rev() {
+        if !qualities.iter().any(|x| x.height == h) {
+            qualities.push(q);
+        }
+    }
+    qualities.sort_by(|a, b| b.height.cmp(&a.height));
+
+    if qualities.is_empty() {
+        if let Some(hls) = sd
+            .get("hlsManifestUrl")
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with("http"))
+        {
+            qualities.push(YtQualityOption {
+                height: 1080,
+                label: if is_live {
+                    "LIVE Auto".to_string()
+                } else {
+                    "Auto (HLS)".to_string()
+                },
+                video_url: hls.to_string(),
+                audio_url: None,
+                user_agent: Some(client_ua.to_string()),
+                fps: 30,
+                ext: "m3u8".to_string(),
+            });
+        }
+    }
+
+    if qualities.is_empty() {
+        return None;
+    }
+
+    let mut subtitles: Vec<YtSubtitleTrack> = Vec::new();
+    if let Some(tracks) = root
+        .get("captions")
+        .and_then(|c| c.get("playerCaptionsTracklistRenderer"))
+        .and_then(|r| r.get("captionTracks"))
+        .and_then(|t| t.as_array())
+    {
+        for tr in tracks {
+            let lang = tr.get("languageCode").and_then(|v| v.as_str()).unwrap_or("");
+            if !matches!(lang, "vi" | "en" | "en-US" | "en-GB") {
+                continue;
+            }
+            let Some(base) = tr.get("baseUrl").and_then(|v| v.as_str()).filter(|u| u.starts_with("http")) else {
+                continue;
+            };
+            let is_auto = tr.get("kind").and_then(|v| v.as_str()) == Some("asr");
+            let vtt_url = if base.contains("fmt=") {
+                base.to_string()
+            } else {
+                format!("{base}&fmt=vtt")
+            };
+            let lbl = tr
+                .get("name")
+                .map(extract_text_field)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| lang.to_uppercase());
+            subtitles.push(YtSubtitleTrack {
+                lang: if is_auto { format!("{lang}-auto") } else { lang.to_string() },
+                label: lbl,
+                url: vtt_url,
+                auto_generated: is_auto,
+            });
+        }
+    }
+
+    Some(YtResolvedVideo {
+        id: video_id.to_string(),
+        title,
+        channel,
+        thumbnail,
+        duration_sec,
+        webpage_url: format!("https://www.youtube.com/watch?v={video_id}"),
+        is_live,
+        qualities,
+        subtitles,
+        sponsor_segments: Vec::new(),
+    })
+}
+
+async fn probe_stream_bytes(client: &reqwest::Client, url: &str, ua: &str) -> bool {
+    if url.contains(".m3u8") || url.contains("manifest/hls") {
+        return true;
+    }
+    let Ok(resp) = client
+        .get(url)
+        .header("User-Agent", ua)
+        .header("Range", "bytes=0-16383")
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    let code = resp.status().as_u16();
+    if code != 200 && code != 206 {
+        return false;
+    }
+    resp.bytes().await.map(|b| !b.is_empty()).unwrap_or(false)
+}
+
+async fn innertube_resolve_player(
+    ipv4_client: &reqwest::Client,
+    video_id: &str,
+) -> Option<YtResolvedVideo> {
+    if video_id.len() != 11 {
+        return None;
+    }
+
+    let profiles = [
+        (
+            "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            "28",
+            "1.61.48",
+            serde_json::json!({
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID_VR",
+                        "clientVersion": "1.61.48",
+                        "deviceMake": "Oculus",
+                        "deviceModel": "Quest 3",
+                        "androidSdkVersion": 32,
+                        "osName": "Android",
+                        "osVersion": "12L",
+                        "hl": "vi",
+                        "gl": "VN"
+                    }
+                },
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            }),
+        ),
+        (
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            "5",
+            "20.10.4",
+            serde_json::json!({
+                "context": {
+                    "client": {
+                        "clientName": "IOS",
+                        "clientVersion": "20.10.4",
+                        "deviceMake": "Apple",
+                        "deviceModel": "iPhone16,2",
+                        "osName": "iPhone",
+                        "osVersion": "18.3.2.22D82",
+                        "hl": "vi",
+                        "gl": "VN"
+                    }
+                },
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            }),
+        ),
+        (
+            "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip",
+            "3",
+            "19.44.38",
+            serde_json::json!({
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID",
+                        "clientVersion": "19.44.38",
+                        "androidSdkVersion": 34,
+                        "osName": "Android",
+                        "osVersion": "14",
+                        "hl": "vi",
+                        "gl": "VN"
+                    }
+                },
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            }),
+        ),
+    ];
+
+    for (ua, cname, cver, payload) in profiles {
+        let Ok(resp) = ipv4_client
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", ua)
+            .header("X-YouTube-Client-Name", cname)
+            .header("X-YouTube-Client-Version", cver)
+            .timeout(Duration::from_secs(8))
+            .json(&payload)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(root) = resp.json::<Value>().await else {
+            continue;
+        };
+        let Some(resolved) = parse_innertube_player(&root, video_id, ua) else {
+            continue;
+        };
+
+        let sample = resolved
+            .qualities
+            .iter()
+            .find(|q| q.height <= 1080)
+            .or_else(|| resolved.qualities.first());
+
+        if let Some(q) = sample {
+            if probe_stream_bytes(ipv4_client, &q.video_url, ua).await {
+                if let Some(ref aurl) = q.audio_url {
+                    if probe_stream_bytes(ipv4_client, aurl, ua).await {
+                        return Some(resolved);
+                    }
+                } else {
+                    return Some(resolved);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_urls_through_local_proxy(cm: &CloudManager, resolved: &mut YtResolvedVideo) {
+    if cm.get_port() == 0 {
+        return;
+    }
+    let default_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    let mut audio_map: HashMap<String, String> = HashMap::new();
+
+    for q in &mut resolved.qualities {
+        let ua = q
+            .user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_ua)
+            .to_string();
+
+        if !q.video_url.contains(".m3u8") && !q.video_url.contains("manifest/hls") {
+            q.video_url = cm.register_yt_stream(q.video_url.clone(), ua.clone(), None);
+        }
+        if let Some(ref aurl) = q.audio_url {
+            if !aurl.contains(".m3u8") && !aurl.contains("manifest/hls") {
+                let proxied = audio_map
+                    .entry(aurl.clone())
+                    .or_insert_with(|| cm.register_yt_stream(aurl.clone(), ua.clone(), None))
+                    .clone();
+                q.audio_url = Some(proxied);
+            }
+        }
+    }
+}
+
 async fn fetch_sponsor_segments(video_id: &str) -> Vec<SponsorSegment> {
     if video_id.len() != 11 {
         return Vec::new();
@@ -514,7 +927,7 @@ fn run_yt_dlp_json(args: &[&str], use_cookies: bool) -> Result<String, String> {
     let out = cmd.output().map_err(|e| format!("Kh\u{00F4}ng ch\u{1EA1}y \u{0111}\u{01B0}\u{1EE3}c yt-dlp: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let short_err: String = stderr.lines().last().unwrap_or(&stderr).chars().take(260).collect();
+        let short_err: String = stderr.lines().last().unwrap_or(&stderr).chars().take(240).collect();
         return Err(if short_err.is_empty() {
             "yt-dlp tr\u{1EA3} l\u{1ED7}i kh\u{00F4}ng x\u{00E1}c \u{0111}\u{1ECB}nh".to_string()
         } else {
@@ -1026,7 +1439,12 @@ impl YouTubeManager {
         .map_err(|e| e.to_string())?
     }
 
-    pub async fn resolve_video(&self, url: String, force_refresh: bool) -> Result<YtResolvedVideo, String> {
+    pub async fn resolve_video(
+        &self,
+        cm: &CloudManager,
+        url: String,
+        force_refresh: bool,
+    ) -> Result<YtResolvedVideo, String> {
         let clean = url.trim().to_string();
         if clean.is_empty() {
             return Err("Thi\u{1EBF}u \u{0111}\u{01B0}\u{1EDD}ng d\u{1EAB}n YouTube".to_string());
@@ -1044,44 +1462,73 @@ impl YouTubeManager {
             }
         }
 
-        // 2. Giai ma bang yt-dlp.exe (co TempCookieGuard bao ve cookie goc + skip translated_subs cho nhanh)
+        // 2. Tang 1: InnerTube ANDROID_VR/IOS/ANDROID dung CHUNG IPv4 Client voi Local Proxy (~0.5s, vuot bot check)
+        let (it_res, sponsor_segs) = tokio::join!(
+            innertube_resolve_player(&cm.ipv4_client, &vid_id),
+            fetch_sponsor_segments(&vid_id)
+        );
+
+        if let Some(mut resolved) = it_res {
+            resolved.sponsor_segments = sponsor_segs;
+            rewrite_urls_through_local_proxy(cm, &mut resolved);
+            if !resolved.is_live && !resolved.id.is_empty() {
+                if let Ok(mut cache) = self.resolve_cache.lock() {
+                    if cache.len() > 80 {
+                        cache.clear();
+                    }
+                    cache.insert(resolved.id.clone(), (Instant::now(), resolved.clone()));
+                }
+            }
+            return Ok(resolved);
+        }
+
+        // 3. Tang 2 (du phong cho video rieng tu/18+): yt-dlp.exe + TempCookieGuard + Local Proxy
         let use_cookies = is_logged_in();
         let clean_for_dlp = clean.clone();
-        let dlp_fut = tauri::async_runtime::spawn_blocking(move || {
+        let json_text = tauri::async_runtime::spawn_blocking(move || {
+            let mut auth_err: Option<String> = None;
             if use_cookies {
-                let res_auth = run_yt_dlp_json(
+                match run_yt_dlp_json(
                     &[
                         "-J",
                         "--skip-download",
                         "--no-playlist",
                         "--extractor-args",
-                        "youtube:player_client=tv,web_safari,mweb,web;skip=translated_subs",
+                        "youtube:player_client=android_vr,ios,tv,web_safari;skip=translated_subs",
                         &clean_for_dlp,
                     ],
                     true,
-                );
-                if res_auth.is_ok() {
-                    return res_auth;
+                ) {
+                    Ok(out) => return Ok(out),
+                    Err(e) => auth_err = Some(e),
                 }
             }
-            run_yt_dlp_json(
+            match run_yt_dlp_json(
                 &[
                     "-J",
                     "--skip-download",
                     "--no-playlist",
                     "--extractor-args",
-                    "youtube:player_client=tv_simply,web_embedded,mweb;skip=translated_subs",
+                    "youtube:player_client=android_vr,ios,tv_simply;skip=translated_subs",
                     &clean_for_dlp,
                 ],
                 false,
-            )
-        });
+            ) {
+                Ok(out) => Ok(out),
+                Err(guest_err) => {
+                    if let Some(ae) = auth_err {
+                        Err(format!("Auth: {ae} | Guest: {guest_err}"))
+                    } else {
+                        Err(guest_err)
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
 
-        let sb_fut = fetch_sponsor_segments(&vid_id);
-        let (dlp_res, sponsor_segs) = tokio::join!(dlp_fut, sb_fut);
-        let json_text = dlp_res.map_err(|e| e.to_string())??;
-
-        let resolved = parse_resolved_video(&json_text, sponsor_segs)?;
+        let mut resolved = parse_resolved_video(&json_text, sponsor_segs)?;
+        rewrite_urls_through_local_proxy(cm, &mut resolved);
         if !resolved.is_live && !resolved.id.is_empty() {
             if let Ok(mut cache) = self.resolve_cache.lock() {
                 if cache.len() > 80 {
@@ -1208,9 +1655,9 @@ impl YouTubeManager {
                 "20",
                 "--extractor-args",
                 if incognito {
-                    "youtube:player_client=tv_simply,web_embedded,mweb"
+                    "youtube:player_client=android_vr,ios,tv_simply"
                 } else {
-                    "youtube:player_client=tv,web_safari,mweb,web"
+                    "youtube:player_client=android_vr,ios,tv,web_safari"
                 },
                 "-f",
                 fmt_spec,

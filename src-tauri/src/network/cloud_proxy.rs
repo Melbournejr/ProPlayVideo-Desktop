@@ -7,7 +7,9 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
@@ -30,6 +32,19 @@ pub struct OAuthPollResult {
     pub account: Option<CloudAccount>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ProxiedYtStream {
+    pub url: String,
+    pub user_agent: String,
+    pub referer: Option<String>,
+}
+
+#[derive(Default)]
+struct YtStreamRegistry {
+    map: HashMap<String, ProxiedYtStream>,
+    order: VecDeque<String>,
+}
+
 #[derive(Clone)]
 pub struct CloudManager {
     pub port: Arc<AtomicU16>,
@@ -37,6 +52,9 @@ pub struct CloudManager {
     pub pending_oauth: Arc<Mutex<Option<PendingOAuthSession>>>,
     pub oauth_poll: Arc<Mutex<OAuthPollResult>>,
     pub thumb_sem: Arc<Semaphore>,
+    yt_streams: Arc<Mutex<YtStreamRegistry>>,
+    yt_seq: Arc<AtomicU64>,
+    pub ipv4_client: reqwest::Client,
 }
 
 #[derive(Clone)]
@@ -47,6 +65,12 @@ pub struct ProxyState {
 
 impl Default for CloudManager {
     fn default() -> Self {
+        let ipv4_client = reqwest::Client::builder()
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         Self {
             port: Arc::new(AtomicU16::new(0)),
             accounts: Arc::new(Mutex::new(Vec::new())),
@@ -57,6 +81,9 @@ impl Default for CloudManager {
                 account: None,
             })),
             thumb_sem: Arc::new(Semaphore::new(4)),
+            yt_streams: Arc::new(Mutex::new(YtStreamRegistry::default())),
+            yt_seq: Arc::new(AtomicU64::new(1)),
+            ipv4_client,
         }
     }
 }
@@ -104,6 +131,44 @@ pub fn percent_decode(input: &str) -> String {
 impl CloudManager {
     pub fn get_port(&self) -> u16 {
         self.port.load(Ordering::Relaxed)
+    }
+
+    pub fn register_yt_stream(
+        &self,
+        url: String,
+        user_agent: String,
+        referer: Option<String>,
+    ) -> String {
+        let port = self.get_port();
+        if port == 0 {
+            return url;
+        }
+        let seq = self.yt_seq.fetch_add(1, Ordering::Relaxed);
+        let id = format!("yt_{seq}");
+        if let Ok(mut reg) = self.yt_streams.lock() {
+            reg.map.insert(
+                id.clone(),
+                ProxiedYtStream {
+                    url,
+                    user_agent,
+                    referer,
+                },
+            );
+            reg.order.push_back(id.clone());
+            while reg.order.len() > 400 {
+                if let Some(old_id) = reg.order.pop_front() {
+                    reg.map.remove(&old_id);
+                }
+            }
+        }
+        format!("http://127.0.0.1:{port}/yt/proxy/{id}")
+    }
+
+    pub fn get_yt_stream(&self, id: &str) -> Option<ProxiedYtStream> {
+        self.yt_streams
+            .lock()
+            .ok()
+            .and_then(|reg| reg.map.get(id).cloned())
     }
 
     pub fn sync_accounts(&self, list: Vec<CloudAccount>) {
@@ -169,6 +234,7 @@ impl CloudManager {
             .route("/cloud/gdrive-public/:file_id", get(handle_gdrive_public))
             .route("/cloud/gdrive/:account_id/:file_id", get(handle_gdrive_private))
             .route("/cloud/webdav/:account_id", get(handle_webdav_stream))
+            .route("/yt/proxy/:stream_id", get(handle_yt_proxy))
             .route("/thumb", get(handle_thumbnail))
             .route(
                 "/vault/stream/:token/:item_id",
@@ -390,6 +456,31 @@ fn proxy_reqwest_response(resp: reqwest::Response) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+async fn handle_yt_proxy(
+    AxumState(state): AxumState<ProxyState>,
+    AxumPath(stream_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(entry) = state.cloud.get_yt_stream(&stream_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut req = state
+        .cloud
+        .ipv4_client
+        .get(&entry.url)
+        .header("User-Agent", &entry.user_agent);
+    if let Some(ref ref_url) = entry.referer {
+        req = req.header("Referer", ref_url);
+    }
+    if let Some(r) = headers.get("range").and_then(|v| v.to_str().ok()) {
+        req = req.header("Range", r);
+    }
+    match req.send().await {
+        Ok(resp) => proxy_reqwest_response(resp),
+        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+    }
+}
+
 fn extract_html_input_value(html: &str, name: &str) -> Option<String> {
     let needle = format!("name=\"{name}\"");
     let pos = html.find(&needle)?;
@@ -552,6 +643,7 @@ async fn handle_webdav_stream(
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     }
 }
+
 #[derive(Deserialize)]
 struct ThumbQuery {
     path: String,

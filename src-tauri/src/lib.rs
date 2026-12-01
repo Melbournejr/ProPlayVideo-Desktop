@@ -586,10 +586,15 @@ async fn yt_fetch_feed(
 #[tauri::command]
 async fn yt_resolve_video(
     yt: State<'_, YouTubeManager>,
+    cm: State<'_, CloudManager>,
     url: String,
     force_refresh: Option<bool>,
 ) -> Result<YtResolvedVideo, String> {
-    yt.resolve_video(url, force_refresh.unwrap_or(false)).await
+    let yt_mgr = yt.inner().clone();
+    let cm_mgr = cm.inner().clone();
+    yt_mgr
+        .resolve_video(&cm_mgr, url, force_refresh.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
