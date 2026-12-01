@@ -12,10 +12,12 @@ import {
   HelpCircle,
   Maximize,
   Minimize2,
+  Moon,
   Pause,
   PictureInPicture2,
   Play,
   Plus,
+  Power,
   RotateCcw,
   RotateCw,
   SkipBack,
@@ -66,6 +68,20 @@ const EQ_PRESETS: { name: string; bands: number[] }[] = [
   { name: "Si\u00EAu tr\u1EA7m", bands: [7, 4, 0, 2, 4] },
   { name: "R\u1EA1p phim", bands: [5, 3, -1, 4, 6] },
   { name: "Gi\u1ECDng n\u00F3i", bands: [-3, 2, 6, 4, 1] }
+];
+
+const COLOR_PRESETS: {
+  name: string;
+  saturation: number;
+  contrast: number;
+  brightness: number;
+  gamma: number;
+  sharpen: number;
+}[] = [
+  { name: "M\u1EB7c \u0111\u1ECBnh", saturation: 0, contrast: 0, brightness: 0, gamma: 0, sharpen: 0 },
+  { name: "R\u1EF1c r\u1EE1", saturation: 28, contrast: 12, brightness: 2, gamma: 5, sharpen: 20 },
+  { name: "\u0110i\u1EC7n \u1EA3nh", saturation: 10, contrast: 18, brightness: -4, gamma: -6, sharpen: 15 },
+  { name: "C\u1EA3nh t\u1ED1i", saturation: 6, contrast: 6, brightness: 4, gamma: 22, sharpen: 10 }
 ];
 
 const SHORTCUT_LIST: Array<[string, string]> = [
@@ -165,7 +181,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     scheduleHide(1300);
   };
 
-  // Nap video & tu dong ap dung cai dat 2 tang
   useEffect(() => {
     eofHandledRef.current = false;
     openedAtRef.current = Date.now();
@@ -176,6 +191,8 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     const initOpts: PlaybackInitOptions = {
       volume: gp.volume,
       audioDownmixStereo: gp.audioDownmixStereo,
+      eqEnabled: gp.eqEnabled ?? true,
+      nightMode: gp.nightMode ?? false,
       eqBands: gp.eqBands,
       subVisible: gp.subVisible,
       subScale: gp.subScale,
@@ -187,8 +204,11 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       saturation: vp.saturation,
       contrast: vp.contrast,
       brightness: vp.brightness,
+      gamma: vp.gamma ?? 0,
       mirror: vp.mirror,
       zoomPercent: vp.zoomPercent,
+      rotate: vp.rotate ?? 0,
+      sharpen: vp.sharpen ?? 0,
       subDelay: vp.subDelay ?? 0,
       audioDelay: vp.audioDelay ?? 0
     };
@@ -207,7 +227,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     return () => window.removeEventListener("beforeunload", onUnload);
   }, [target, startSec, onProgressSave]);
 
-  // Sleep Timer countdown
   useEffect(() => {
     if (sleepRemainingSec <= 0) return;
     const id = window.setInterval(() => {
@@ -224,7 +243,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     return () => window.clearInterval(id);
   }, [sleepRemainingSec > 0]);
 
-  // Poll Nerd Stats when enabled
   useEffect(() => {
     if (!showNerdStats) return;
     const fetchStats = () => {
@@ -235,7 +253,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     return () => window.clearInterval(id);
   }, [showNerdStats]);
 
-  // Poll snapshot
   useEffect(() => {
     const id = window.setInterval(async () => {
       if (pollInFlightRef.current) return;
@@ -303,21 +320,38 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     const saturation = patch.saturation ?? cur?.saturation ?? perVideoPrefs.saturation;
     const contrast = patch.contrast ?? cur?.contrast ?? perVideoPrefs.contrast;
     const brightness = patch.brightness ?? cur?.brightness ?? perVideoPrefs.brightness;
+    const gamma = patch.gamma ?? cur?.gamma ?? perVideoPrefs.gamma ?? 0;
     const mirror = patch.mirror ?? cur?.mirror ?? perVideoPrefs.mirror;
     const zoomPercent = patch.zoomPercent ?? cur?.zoomPercent ?? perVideoPrefs.zoomPercent;
+    const rotate = patch.rotate ?? cur?.rotate ?? perVideoPrefs.rotate ?? 0;
+    const sharpen = patch.sharpen ?? cur?.sharpen ?? perVideoPrefs.sharpen ?? 0;
     const aspectMode = patch.aspectMode ?? cur?.aspectMode ?? globalPrefs.aspectMode;
 
     setSnap((prev) =>
       prev
-        ? { ...prev, saturation, contrast, brightness, mirror, zoomPercent, aspectMode }
+        ? {
+            ...prev,
+            saturation,
+            contrast,
+            brightness,
+            gamma,
+            mirror,
+            zoomPercent,
+            rotate,
+            sharpen,
+            aspectMode
+          }
         : prev
     );
     invoke("mpv_set_video_filters", {
       saturation,
       contrast,
       brightness,
+      gamma,
       mirror,
       zoomPercent,
+      rotate,
+      sharpen,
       aspectMode
     });
 
@@ -328,17 +362,33 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       patch.saturation !== undefined ||
       patch.contrast !== undefined ||
       patch.brightness !== undefined ||
+      patch.gamma !== undefined ||
       patch.mirror !== undefined ||
-      patch.zoomPercent !== undefined
+      patch.zoomPercent !== undefined ||
+      patch.rotate !== undefined ||
+      patch.sharpen !== undefined
     ) {
-      onUpdatePerVideoPrefs(target, { saturation, contrast, brightness, mirror, zoomPercent });
+      onUpdatePerVideoPrefs(target, {
+        saturation,
+        contrast,
+        brightness,
+        gamma,
+        mirror,
+        zoomPercent,
+        rotate,
+        sharpen
+      });
     }
   };
 
-  const applyEqBands = (bands: number[]) => {
-    setSnap((prev) => (prev ? { ...prev, eqBands: bands } : prev));
-    invoke("mpv_set_eq_bands", { bands });
-    onUpdateGlobalPrefs({ eqBands: bands });
+  const applyAudioFilters = (patch: { eqEnabled?: boolean; bands?: number[]; nightMode?: boolean }) => {
+    const eqEnabled = patch.eqEnabled ?? snap?.eqEnabled ?? globalPrefs.eqEnabled ?? true;
+    const bands = patch.bands ?? snap?.eqBands ?? globalPrefs.eqBands ?? [0, 0, 0, 0, 0];
+    const nightMode = patch.nightMode ?? snap?.nightMode ?? globalPrefs.nightMode ?? false;
+
+    setSnap((prev) => (prev ? { ...prev, eqEnabled, eqBands: bands, nightMode } : prev));
+    invoke("mpv_set_audio_filters", { eqEnabled, bands, nightMode });
+    onUpdateGlobalPrefs({ eqEnabled, eqBands: bands, nightMode });
   };
 
   const applySubtitleStyle = (visible: boolean, scale: number, color: string) => {
@@ -362,7 +412,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     flashToast(`\u0110\u00E3 \u0111\u00E1nh d\u1EA5u: ${lbl}`);
   };
 
-  // Full Desktop Keyboard Shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -447,7 +496,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
 
   const isMini = snap?.isMiniPlayer ?? false;
 
-  // ===================== MINI PLAYER (PiP) MODE =====================
   if (isMini) {
     return (
       <div
@@ -536,8 +584,10 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     );
   }
 
-  // ===================== COMPACT FULL PLAYER OVERLAY =====================
   const hudVisible = showHud || modal !== "none" || !(snap?.isPlaying ?? true);
+  const currentEqEnabled = snap?.eqEnabled ?? globalPrefs.eqEnabled ?? true;
+  const currentNightMode = snap?.nightMode ?? globalPrefs.nightMode ?? false;
+  const currentRotate = snap?.rotate ?? perVideoPrefs.rotate ?? 0;
 
   return (
     <div
@@ -574,7 +624,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         style={{ position: "absolute", top: 0, left: 0, right: 0, height: 32, zIndex: 10 }}
       />
 
-      {/* Nerd Stats Overlay */}
       {showNerdStats && nerdStats && (
         <div className="nerd-stats-box mono">
           <div style={{ fontWeight: 700, color: "var(--accent)", marginBottom: 4 }}>{"NERD STATS (libmpv D3D11)"}</div>
@@ -628,7 +677,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         </div>
       )}
 
-      {/* Compact Centered Bottom Control Bar */}
       {modal === "none" && (
         <div
           className={`player-hud-wrap ${themeEngine === "cinema_showcase" ? "cinema-hud" : "player-hud-dark"} ${hudVisible ? "" : "hidden"}`}
@@ -784,9 +832,9 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         </div>
       )}
 
-      {/* Pro Studio Bottom Sheet */}
+      {/* Pro Studio Bottom Sheet (Expanded: Gamma, Sharpen, Rotate 90, Color Presets, EQ Bypass, Night Mode) */}
       {modal === "studio" && (
-        <div className="bottom-sheet player-hud-dark">
+        <div className="bottom-sheet player-hud-dark" style={{ maxHeight: 440 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 13.5 }}>
               <Sparkles size={15} color="var(--accent)" />
@@ -810,42 +858,73 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
           {studioTab === "video" ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                <button className={`pill-btn ${snap?.abLoopA !== null ? "active" : ""}`} style={{ height: 28 }} onClick={() => invoke("mpv_set_ab_loop", { point: "a" })}>
+                <button className={`pill-btn ${snap?.abLoopA !== null ? "active" : ""}`} style={{ height: 27, fontSize: 11.5 }} onClick={() => invoke("mpv_set_ab_loop", { point: "a" })}>
                   {snap?.abLoopA !== null && snap?.abLoopA !== undefined ? `A: ${formatSec(snap.abLoopA)}` : "\u0110\u1EB7t A"}
                 </button>
-                <button className={`pill-btn ${snap?.abLoopB !== null ? "active" : ""}`} style={{ height: 28 }} onClick={() => invoke("mpv_set_ab_loop", { point: "b" })}>
+                <button className={`pill-btn ${snap?.abLoopB !== null ? "active" : ""}`} style={{ height: 27, fontSize: 11.5 }} onClick={() => invoke("mpv_set_ab_loop", { point: "b" })}>
                   {snap?.abLoopB !== null && snap?.abLoopB !== undefined ? `B: ${formatSec(snap.abLoopB)}` : "\u0110\u1EB7t B"}
                 </button>
                 {(snap?.abLoopA !== null || snap?.abLoopB !== null) && (
-                  <button className="pill-btn" style={{ height: 28 }} onClick={() => invoke("mpv_set_ab_loop", { point: "clear" })}>{"X\u00F3a A-B"}</button>
+                  <button className="pill-btn" style={{ height: 27, fontSize: 11.5 }} onClick={() => invoke("mpv_set_ab_loop", { point: "clear" })}>{"X\u00F3a A-B"}</button>
                 )}
-                <button className="pill-btn" style={{ height: 28 }} onClick={() => invoke("mpv_frame_step", { forward: false })}>{"-1 Frame"}</button>
-                <button className="pill-btn" style={{ height: 28 }} onClick={() => invoke("mpv_frame_step", { forward: true })}>{"+1 Frame"}</button>
+                <button className="pill-btn" style={{ height: 27, fontSize: 11.5 }} onClick={() => invoke("mpv_frame_step", { forward: false })}>{"-1 Frame"}</button>
+                <button className="pill-btn" style={{ height: 27, fontSize: 11.5 }} onClick={() => invoke("mpv_frame_step", { forward: true })}>{"+1 Frame"}</button>
                 <button
                   className={`pill-btn ${snap?.mirror ? "active" : ""}`}
-                  style={{ height: 28 }}
+                  style={{ height: 27, fontSize: 11.5 }}
                   onClick={() => applyVideoFilters({ mirror: !(snap?.mirror ?? false) })}
                 >
                   <FlipHorizontal2 size={13} />
                   <span>{"L\u1EADt g\u01B0\u01A1ng"}</span>
                 </button>
                 <button
-                  className="pill-btn"
-                  style={{ height: 28 }}
-                  onClick={() => applyVideoFilters({ saturation: 0, contrast: 0, brightness: 0, zoomPercent: 100, mirror: false })}
+                  className={`pill-btn ${currentRotate !== 0 ? "active" : ""}`}
+                  style={{ height: 27, fontSize: 11.5 }}
+                  onClick={() => {
+                    const nextRot = (currentRotate + 90) % 360;
+                    applyVideoFilters({ rotate: nextRot });
+                    flashToast(`Xoay khung: ${nextRot}\u00B0`);
+                  }}
                 >
-                  {"M\u1EB7c \u0111\u1ECBnh"}
+                  <RotateCw size={12} />
+                  <span>{`Xoay ${currentRotate}\u00B0`}</span>
                 </button>
+              </div>
+
+              {/* 1-Click Color Presets */}
+              <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, paddingTop: 4, borderTop: "1px solid rgba(255,255,255,0.10)" }}>
+                <span style={{ fontSize: 11.5, color: "rgba(255,255,255,0.72)" }}>{"Preset m\u00E0u:"}</span>
+                {COLOR_PRESETS.map((cp) => (
+                  <button
+                    key={cp.name}
+                    className="pill-btn"
+                    style={{ height: 26, padding: "0 10px", fontSize: 11 }}
+                    onClick={() => {
+                      applyVideoFilters({
+                        saturation: cp.saturation,
+                        contrast: cp.contrast,
+                        brightness: cp.brightness,
+                        gamma: cp.gamma,
+                        sharpen: cp.sharpen,
+                        ...(cp.name === COLOR_PRESETS[0].name ? { zoomPercent: 100, mirror: false, rotate: 0 } : {})
+                      });
+                    }}
+                  >
+                    {cp.name}
+                  </button>
+                ))}
               </div>
 
               {[
                 { label: "\u0110\u1ED9 t\u01B0\u01A1i m\u00E0u", min: -100, max: 100, val: snap?.saturation ?? perVideoPrefs.saturation, key: "saturation" as const },
                 { label: "T\u01B0\u01A1ng ph\u1EA3n", min: -100, max: 100, val: snap?.contrast ?? perVideoPrefs.contrast, key: "contrast" as const },
                 { label: "\u0110\u1ED9 s\u00E1ng", min: -100, max: 100, val: snap?.brightness ?? perVideoPrefs.brightness, key: "brightness" as const },
+                { label: "Gamma (V\u00F9ng t\u1ED1i)", min: -100, max: 100, val: snap?.gamma ?? perVideoPrefs.gamma ?? 0, key: "gamma" as const },
+                { label: "\u0110\u1ED9 n\u00E9t (GPU)", min: 0, max: 100, val: snap?.sharpen ?? perVideoPrefs.sharpen ?? 0, key: "sharpen" as const },
                 { label: "Ph\u00F3ng to (%)", min: 100, max: 400, val: snap?.zoomPercent ?? perVideoPrefs.zoomPercent, key: "zoomPercent" as const }
               ].map((row) => (
                 <div key={row.key} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12 }}>
-                  <span style={{ width: 88 }}>{row.label}</span>
+                  <span style={{ width: 104 }}>{row.label}</span>
                   <input
                     type="range"
                     min={row.min}
@@ -859,10 +938,43 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               ))}
             </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+              {/* Bypass EQ & Night Mode Toggles */}
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
+                <button
+                  className={`pill-btn ${currentEqEnabled ? "active" : ""}`}
+                  style={{ height: 29, fontSize: 11.5 }}
+                  onClick={() => {
+                    const next = !currentEqEnabled;
+                    applyAudioFilters({ eqEnabled: next });
+                    flashToast(next ? "\u0110\u00E3 b\u1EADt b\u1ED9 ch\u1EC9nh EQ" : "\u0110\u00E3 t\u1EAFt t\u1EA1m EQ (Bypass)");
+                  }}
+                >
+                  <Power size={13} />
+                  <span>{currentEqEnabled ? "EQ: \u0110ang b\u1EADt" : "EQ: \u0110ang t\u1EAFt (G\u1ED1c)"}</span>
+                </button>
+                <button
+                  className={`pill-btn ${currentNightMode ? "active" : ""}`}
+                  style={{ height: 29, fontSize: 11.5 }}
+                  onClick={() => {
+                    const next = !currentNightMode;
+                    applyAudioFilters({ nightMode: next });
+                    flashToast(next ? "B\u1EADt Ch\u1EBF \u0111\u1ED9 ban \u0111\u00EAm (R\u00F5 l\u1EDDi tho\u1EA1i)" : "T\u1EAFt Ch\u1EBF \u0111\u1ED9 ban \u0111\u00EAm");
+                  }}
+                >
+                  <Moon size={13} />
+                  <span>{currentNightMode ? "Ban \u0111\u00EAm (Tho\u1EA1i r\u00F5): B\u1EACT" : "Ban \u0111\u00EAm (Tho\u1EA1i r\u00F5): T\u1EAET"}</span>
+                </button>
+              </div>
+
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, opacity: currentEqEnabled ? 1 : 0.48 }}>
                 {EQ_PRESETS.map((p) => (
-                  <button key={p.name} className="pill-btn" style={{ height: 28 }} onClick={() => applyEqBands(p.bands)}>
+                  <button
+                    key={p.name}
+                    className="pill-btn"
+                    style={{ height: 27, fontSize: 11.5 }}
+                    onClick={() => applyAudioFilters({ eqEnabled: true, bands: p.bands })}
+                  >
                     {p.name}
                   </button>
                 ))}
@@ -870,18 +982,19 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               {EQ_LABELS.map((lbl, idx) => {
                 const val = snap?.eqBands?.[idx] ?? globalPrefs.eqBands[idx] ?? 0;
                 return (
-                  <div key={lbl} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12 }}>
+                  <div key={lbl} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12, opacity: currentEqEnabled ? 1 : 0.45 }}>
                     <span className="mono" style={{ width: 46 }}>{lbl}</span>
                     <input
                       type="range"
                       min={-12}
                       max={12}
                       step={1}
+                      disabled={!currentEqEnabled}
                       value={val}
                       onChange={(e) => {
                         const next = [...(snap?.eqBands ?? globalPrefs.eqBands ?? [0, 0, 0, 0, 0])];
                         next[idx] = Number(e.target.value);
-                        applyEqBands(next);
+                        applyAudioFilters({ bands: next });
                       }}
                       style={{ flex: 1, accentColor: "var(--accent)" }}
                     />
@@ -971,7 +1084,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             ))}
           </div>
 
-          {/* Sleep Timer */}
           <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginBottom: 10, paddingTop: 8, borderTop: "1px solid rgba(255,255,255,0.12)", fontSize: 12 }}>
             <Clock size={13} color="var(--accent)" />
             <span>{"H\u1EB9n gi\u1EDD t\u1EAFt:"}</span>
@@ -993,7 +1105,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             })}
           </div>
 
-          {/* Sub Delay & Audio Delay */}
           <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10, paddingTop: 8, borderTop: "1px solid rgba(255,255,255,0.12)", fontSize: 12 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
               <span>{`Tr\u1EC5 ph\u1EE5 \u0111\u1EC1: ${(snap?.subDelay ?? perVideoPrefs.subDelay ?? 0).toFixed(1)}s`}</span>
@@ -1119,7 +1230,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         </div>
       )}
 
-      {/* Bookmarks Bottom Sheet */}
       {modal === "bookmarks" && (
         <div className="bottom-sheet player-hud-dark">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
@@ -1194,7 +1304,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         </div>
       )}
 
-      {/* Keyboard Shortcuts Help Sheet */}
       {modal === "shortcuts" && (
         <div className="bottom-sheet player-hud-dark">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>

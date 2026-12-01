@@ -2,22 +2,35 @@ import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Film, Folder } from "lucide-react";
 
-const thumbCache = new Map<string, string | null>();
-const pendingQueue: Array<() => void> = [];
-let activeCount = 0;
-const MAX_CONCURRENT = 4;
+let cachedProxyPort = 0;
+let portFetchPromise: Promise<number> | null = null;
+const failedThumbKeys = new Set<string>();
 
-function enqueueThumbTask(task: () => Promise<void>) {
-  const run = () => {
-    activeCount++;
-    task().finally(() => {
-      activeCount--;
-      const next = pendingQueue.shift();
-      if (next) next();
-    });
-  };
-  if (activeCount < MAX_CONCURRENT) run();
-  else pendingQueue.push(run);
+export function clearThumbFailureCache() {
+  failedThumbKeys.clear();
+}
+
+async function resolveProxyPort(): Promise<number> {
+  if (cachedProxyPort > 0) return cachedProxyPort;
+  if (!portFetchPromise) {
+    portFetchPromise = (async () => {
+      for (let i = 0; i < 20; i++) {
+        try {
+          const p = await invoke<number>("cloud_get_proxy_port");
+          if (p > 0) {
+            cachedProxyPort = p;
+            return p;
+          }
+        } catch {
+          // ignore
+        }
+        await new Promise((r) => window.setTimeout(r, 75));
+      }
+      portFetchPromise = null;
+      return 0;
+    })();
+  }
+  return portFetchPromise;
 }
 
 interface VideoThumbProps {
@@ -41,51 +54,74 @@ export const VideoThumb: React.FC<VideoThumbProps> = ({
 }) => {
   const cacheKey = `${path}::${modifiedMs}`;
   const containerRef = useRef<HTMLDivElement>(null);
-  const [src, setSrc] = useState<string | null>(() => (thumbCache.has(cacheKey) ? thumbCache.get(cacheKey)! : null));
-  const [visible, setVisible] = useState(false);
+  const [port, setPort] = useState<number>(cachedProxyPort);
+  const [shouldLoad, setShouldLoad] = useState<boolean>(false);
+  const [failed, setFailed] = useState<boolean>(() => failedThumbKeys.has(cacheKey));
 
   useEffect(() => {
-    if (thumbCache.has(cacheKey)) {
-      setSrc(thumbCache.get(cacheKey)!);
-      return;
-    }
-    const el = containerRef.current;
-    if (!el) return;
-    const obs = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setVisible(true);
-          obs.disconnect();
-        }
-      },
-      { rootMargin: "180px" }
-    );
-    obs.observe(el);
-    return () => obs.disconnect();
+    setFailed(failedThumbKeys.has(cacheKey));
   }, [cacheKey]);
 
   useEffect(() => {
-    if (!visible || !path || thumbCache.has(cacheKey)) return;
-    let cancelled = false;
-    enqueueThumbTask(async () => {
-      if (cancelled || thumbCache.has(cacheKey)) return;
-      try {
-        const dataUrl = await invoke<string | null>("get_video_thumbnail", { path, modifiedMs });
-        thumbCache.set(cacheKey, dataUrl ?? null);
-        if (!cancelled) setSrc(dataUrl ?? null);
-      } catch {
-        thumbCache.set(cacheKey, null);
-      }
+    if (port > 0) return;
+    let alive = true;
+    resolveProxyPort().then((p) => {
+      if (alive && p > 0) setPort(p);
     });
     return () => {
-      cancelled = true;
+      alive = false;
     };
-  }, [visible, path, modifiedMs, cacheKey]);
+  }, [port]);
+
+  useEffect(() => {
+    if (!path || failed) return;
+    const el = containerRef.current;
+    if (!el) return;
+    let timer: number | null = null;
+
+    const obs = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.some((e) => e.isIntersecting);
+        if (visible) {
+          if (timer) window.clearTimeout(timer);
+          timer = window.setTimeout(() => {
+            setShouldLoad(true);
+            obs.disconnect();
+          }, 35);
+        } else if (timer) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+      },
+      { rootMargin: "140px" }
+    );
+    obs.observe(el);
+    return () => {
+      if (timer) window.clearTimeout(timer);
+      obs.disconnect();
+    };
+  }, [path, failed]);
+
+  const imgSrc =
+    shouldLoad && !failed && port > 0 && path
+      ? `http://127.0.0.1:${port}/thumb?path=${encodeURIComponent(path)}&m=${modifiedMs}`
+      : null;
 
   return (
     <div ref={containerRef} className={`thumb-box ${className}`} style={style}>
-      {src ? (
-        <img src={src} alt="" className="thumb-img" loading="lazy" draggable={false} />
+      {imgSrc ? (
+        <img
+          src={imgSrc}
+          alt=""
+          className="thumb-img"
+          loading="lazy"
+          decoding="async"
+          draggable={false}
+          onError={() => {
+            failedThumbKeys.add(cacheKey);
+            setFailed(true);
+          }}
+        />
       ) : (
         <div className="thumb-fallback">
           {kind === "folder" ? <Folder size={26} color="var(--accent)" /> : <Film size={24} color="var(--accent)" />}

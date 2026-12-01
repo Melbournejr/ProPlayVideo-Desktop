@@ -60,7 +60,7 @@ import {
 } from "./themes/themeConfig";
 import { PlayerView } from "./components/PlayerView";
 import { formatSec } from "./components/SeekBar";
-import { VideoThumb } from "./components/VideoThumb";
+import { clearThumbFailureCache, VideoThumb } from "./components/VideoThumb";
 import { ResizeHandles } from "./components/ResizeHandles";
 import { StreamHub } from "./components/StreamHub";
 import { VaultView } from "./components/VaultView";
@@ -71,6 +71,8 @@ type LibraryFilter = "folders" | "watch_later" | "history";
 const DEFAULT_GLOBAL_PREFS: GlobalPlayerPrefs = {
   volume: 100,
   audioDownmixStereo: true,
+  eqEnabled: true,
+  nightMode: false,
   eqBands: [0, 0, 0, 0, 0],
   subVisible: true,
   subScale: 1.0,
@@ -85,8 +87,11 @@ const DEFAULT_PER_VIDEO_PREFS: PerVideoPrefs = {
   saturation: 0,
   contrast: 0,
   brightness: 0,
+  gamma: 0,
   mirror: false,
   zoomPercent: 100,
+  rotate: 0,
+  sharpen: 0,
   subDelay: 0,
   audioDelay: 0
 };
@@ -289,6 +294,13 @@ export const App: React.FC = () => {
   // Load initial persisted state, version, downloads & LAN server status
   useEffect(() => {
     invoke<string>("get_app_version").then(setAppVersion).catch(() => {});
+    invoke<LibraryScanResult | null>("load_library_cache")
+      .then((cached) => {
+        if (cached && cached.videos.length > 0) {
+          setLibrary((prev) => (prev.videos.length === 0 ? cached : prev));
+        }
+      })
+      .catch(() => {});
     invoke<AppPersistedState>("load_state")
       .then((loaded) => {
         const merged: AppPersistedState = {
@@ -1605,7 +1617,7 @@ export const App: React.FC = () => {
                   className="pill-btn"
                   style={{ height: 30, fontSize: 11.5 }}
                   onClick={async () => {
-                    const freed = await invoke<number>("clear_thumbnail_cache").catch(() => 0);
+                    const freed = await invoke<number>("clear_thumbnail_cache").catch(() => 0); clearThumbFailureCache();
                     showToast(`\u0110\u00E3 d\u1ECDn ${formatBytes(freed)} cache Thumbnail`);
                   }}
                 >

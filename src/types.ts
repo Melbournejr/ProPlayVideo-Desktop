@@ -40,6 +40,8 @@ export interface WatchProgressEntry {
 export interface GlobalPlayerPrefs {
   volume: number;
   audioDownmixStereo: boolean;
+  eqEnabled: boolean;
+  nightMode: boolean;
   eqBands: number[];
   subVisible: boolean;
   subScale: number;
@@ -54,8 +56,11 @@ export interface PerVideoPrefs {
   saturation: number;
   contrast: number;
   brightness: number;
+  gamma: number;
   mirror: boolean;
   zoomPercent: number;
+  rotate: number;
+  sharpen: number;
   subDelay: number;
   audioDelay: number;
 }
@@ -159,13 +164,18 @@ export interface PlayerSnapshot {
   saturation: number;
   contrast: number;
   brightness: number;
+  gamma: number;
   mirror: boolean;
   zoomPercent: number;
+  rotate: number;
+  sharpen: number;
   subVisible: boolean;
   subScale: number;
   subColor: string;
   subDelay: number;
   audioDelay: number;
+  eqEnabled: boolean;
+  nightMode: boolean;
   eqBands: number[];
   aspectMode: string;
   eofReached: boolean;

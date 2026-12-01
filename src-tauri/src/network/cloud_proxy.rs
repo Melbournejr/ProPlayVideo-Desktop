@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
 
 #[derive(Debug, Clone)]
 pub struct PendingOAuthSession {
@@ -35,6 +36,7 @@ pub struct CloudManager {
     pub accounts: Arc<Mutex<Vec<CloudAccount>>>,
     pub pending_oauth: Arc<Mutex<Option<PendingOAuthSession>>>,
     pub oauth_poll: Arc<Mutex<OAuthPollResult>>,
+    pub thumb_sem: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -54,6 +56,7 @@ impl Default for CloudManager {
                 message: String::new(),
                 account: None,
             })),
+            thumb_sem: Arc::new(Semaphore::new(4)),
         }
     }
 }
@@ -166,6 +169,7 @@ impl CloudManager {
             .route("/cloud/gdrive-public/:file_id", get(handle_gdrive_public))
             .route("/cloud/gdrive/:account_id/:file_id", get(handle_gdrive_private))
             .route("/cloud/webdav/:account_id", get(handle_webdav_stream))
+            .route("/thumb", get(handle_thumbnail))
             .route(
                 "/vault/stream/:token/:item_id",
                 get(crate::vault::stream::handle_vault_stream),
@@ -546,5 +550,41 @@ async fn handle_webdav_stream(
     match req.send().await {
         Ok(resp) => proxy_reqwest_response(resp),
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+    }
+}
+#[derive(Deserialize)]
+struct ThumbQuery {
+    path: String,
+    #[serde(default)]
+    m: u64,
+}
+
+async fn handle_thumbnail(
+    AxumState(state): AxumState<ProxyState>,
+    Query(q): Query<ThumbQuery>,
+) -> Response {
+    if q.path.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Ok(_permit) = state.cloud.thumb_sem.acquire().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let path = q.path;
+    let mod_ms = q.m;
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        crate::library::thumbnail::get_or_create_thumbnail_bytes(&path, mod_ms)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    match bytes {
+        Some(data) => Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "image/jpeg")
+            .header("Cache-Control", "public, max-age=31536000, immutable")
+            .body(Body::from(data))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }

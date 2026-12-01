@@ -3,7 +3,7 @@ use base64::Engine;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-pub fn get_or_create_thumbnail_data_url(path: &str, modified_ms: u64) -> Option<String> {
+pub fn get_or_create_thumbnail_bytes(path: &str, modified_ms: u64) -> Option<Vec<u8>> {
     if path.is_empty() {
         return None;
     }
@@ -18,15 +18,34 @@ pub fn get_or_create_thumbnail_data_url(path: &str, modified_ms: u64) -> Option<
 
     if let Ok(bytes) = std::fs::read(&cache_file) {
         if !bytes.is_empty() {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            return Some(format!("data:image/jpeg;base64,{b64}"));
+            return Some(bytes);
         }
     }
 
     let jpeg_bytes = extract_platform_jpeg(path)?;
     let _ = std::fs::write(&cache_file, &jpeg_bytes);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+    Some(jpeg_bytes)
+}
+
+pub fn get_or_create_thumbnail_data_url(path: &str, modified_ms: u64) -> Option<String> {
+    let bytes = get_or_create_thumbnail_bytes(path, modified_ms)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Some(format!("data:image/jpeg;base64,{b64}"))
+}
+
+pub fn clear_thumbnail_cache() -> u64 {
+    let thumbs_dir = app_data_dir().join("thumbs");
+    let mut freed: u64 = 0;
+    if let Ok(entries) = std::fs::read_dir(&thumbs_dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() && std::fs::remove_file(entry.path()).is_ok() {
+                    freed += meta.len();
+                }
+            }
+        }
+    }
+    freed
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -136,7 +155,6 @@ fn extract_platform_jpeg(path: &str) -> Option<Vec<u8>> {
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
 
     unsafe {
-        // COINIT_APARTMENTTHREADED = 0x2
         let co_hr = CoInitializeEx(std::ptr::null_mut(), 0x2);
         let should_uninit = co_hr == 0 || co_hr == 1;
 
@@ -154,10 +172,8 @@ fn extract_platform_jpeg(path: &str) -> Option<Vec<u8>> {
 
             let raw = factory_ptr as *mut IShellItemImageFactoryRaw;
             let vtbl = (*raw).vtbl;
-            // SIZE { cx: 360, cy: 360 } packed into u64 for x64 Win32 ABI
-            let size_packed: u64 = (360u32 as u64) | ((360u32 as u64) << 32);
+            let size_packed: u64 = (320u32 as u64) | ((320u32 as u64) << 32);
             let mut hbmp: *mut c_void = std::ptr::null_mut();
-            // SIIGBF_THUMBNAILONLY (0x08) | SIIGBF_BIGGERSIZEOK (0x01) = 0x09
             let hr_img = ((*vtbl).get_image)(factory_ptr, size_packed, 0x09, &mut hbmp);
             ((*vtbl).release)(factory_ptr);
 
@@ -192,10 +208,10 @@ fn extract_platform_jpeg(path: &str) -> Option<Vec<u8>> {
             let mut bmi: BitmapInfo = std::mem::zeroed();
             bmi.bmi_header.bi_size = std::mem::size_of::<BitmapInfoHeader>() as u32;
             bmi.bmi_header.bi_width = w;
-            bmi.bmi_header.bi_height = -h; // top-down DIB
+            bmi.bmi_header.bi_height = -h;
             bmi.bmi_header.bi_planes = 1;
             bmi.bmi_header.bi_bit_count = 32;
-            bmi.bmi_header.bi_compression = 0; // BI_RGB
+            bmi.bmi_header.bi_compression = 0;
 
             let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
             let lines = GetDIBits(
@@ -222,7 +238,7 @@ fn extract_platform_jpeg(path: &str) -> Option<Vec<u8>> {
             }
 
             let mut jpeg_buf = Vec::new();
-            let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, 78);
+            let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, 75);
             encoder
                 .encode(&rgb, w as u32, h as u32, ExtendedColorType::Rgb8)
                 .ok()?;
@@ -234,18 +250,4 @@ fn extract_platform_jpeg(path: &str) -> Option<Vec<u8>> {
         }
         res
     }
-}
-pub fn clear_thumbnail_cache() -> u64 {
-    let thumbs_dir = app_data_dir().join("thumbs");
-    let mut freed: u64 = 0;
-    if let Ok(entries) = std::fs::read_dir(&thumbs_dir) {
-        for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() && std::fs::remove_file(entry.path()).is_ok() {
-                    freed += meta.len();
-                }
-            }
-        }
-    }
-    freed
 }

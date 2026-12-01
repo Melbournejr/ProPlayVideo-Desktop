@@ -10,8 +10,8 @@ use library::file_ops::{
     path_exists, rename_video_file, reveal_in_explorer, FileDetails,
 };
 use library::scanner::{
-    load_persisted_state, save_persisted_state, scan_local_videos, AppPersistedState, CloudAccount,
-    LibraryScanResult,
+    load_library_cache as load_cached_library, load_persisted_state, save_persisted_state,
+    scan_local_videos, AppPersistedState, CloudAccount, LibraryScanResult,
 };
 use network::cloud_ops::{
     browse_cloud_account, connect_smb_share, resolve_gdrive_public, start_gdrive_oauth, CloudEntry,
@@ -153,6 +153,14 @@ async fn clear_thumbnail_cache() -> u64 {
     tauri::async_runtime::spawn_blocking(library::thumbnail::clear_thumbnail_cache)
         .await
         .unwrap_or(0)
+}
+
+#[tauri::command]
+async fn load_library_cache() -> Option<LibraryScanResult> {
+    tauri::async_runtime::spawn_blocking(load_cached_library)
+        .await
+        .ok()
+        .flatten()
 }
 
 #[tauri::command]
@@ -640,21 +648,48 @@ async fn mpv_set_ab_loop(ctrl: State<'_, PlayerController>, point: String) -> Re
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn mpv_set_video_filters(
     ctrl: State<'_, PlayerController>,
     saturation: i32,
     contrast: i32,
     brightness: i32,
+    gamma: i32,
     mirror: bool,
     zoom_percent: i32,
+    rotate: i32,
+    sharpen: i32,
     aspect_mode: String,
 ) -> Result<(), String> {
     let c = ctrl.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        c.set_video_filters(saturation, contrast, brightness, mirror, zoom_percent, &aspect_mode)
+        c.set_video_filters(
+            saturation,
+            contrast,
+            brightness,
+            gamma,
+            mirror,
+            zoom_percent,
+            rotate,
+            sharpen,
+            &aspect_mode,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mpv_set_audio_filters(
+    ctrl: State<'_, PlayerController>,
+    eq_enabled: bool,
+    bands: Vec<f32>,
+    night_mode: bool,
+) -> Result<(), String> {
+    let c = ctrl.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_audio_filters(eq_enabled, bands, night_mode))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -853,6 +888,7 @@ pub fn run() {
             save_state,
             get_video_thumbnail,
             clear_thumbnail_cache,
+            load_library_cache,
             scan_library,
             pick_video_file,
             pick_video_files,
@@ -914,6 +950,7 @@ pub fn run() {
             mpv_set_audio_downmix,
             mpv_set_ab_loop,
             mpv_set_video_filters,
+            mpv_set_audio_filters,
             mpv_set_eq_bands,
             mpv_set_subtitle_style,
             mpv_add_subtitle,

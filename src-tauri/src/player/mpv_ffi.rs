@@ -91,7 +91,7 @@ impl MpvHandle {
                 ("audio-channels", "stereo"),
                 ("audio-normalize-downmix", "yes"),
                 ("aid", "auto"),
-                ("cache", "yes"),
+                ("cache", "auto"),
                 ("demuxer-readahead-secs", "10"),
                 ("demuxer-max-bytes", "64MiB"),
                 ("hr-seek", "yes"),

@@ -3,10 +3,28 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use walkdir::WalkDir;
+use walkdir::{DirEntry, WalkDir};
 
 const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "avi", "ts", "m4v", "flv", "wmv", "mpg", "mpeg", "m2ts",
+];
+
+const IGNORED_DIRS: &[&str] = &[
+    "$recycle.bin",
+    "system volume information",
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "appdata",
+    "node_modules",
+    ".git",
+    "target",
+    "recovery",
+    "perflogs",
+    "msocache",
+    "config.msi",
+    "__pycache__",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +85,10 @@ pub struct GlobalPlayerPrefs {
     pub volume: f64,
     #[serde(default = "default_true")]
     pub audio_downmix_stereo: bool,
+    #[serde(default = "default_true")]
+    pub eq_enabled: bool,
+    #[serde(default)]
+    pub night_mode: bool,
     #[serde(default = "default_eq_bands")]
     pub eq_bands: Vec<f32>,
     #[serde(default = "default_true")]
@@ -84,6 +106,8 @@ impl Default for GlobalPlayerPrefs {
         Self {
             volume: default_volume(),
             audio_downmix_stereo: true,
+            eq_enabled: true,
+            night_mode: false,
             eq_bands: default_eq_bands(),
             sub_visible: true,
             sub_scale: default_sub_scale(),
@@ -109,9 +133,15 @@ pub struct PerVideoPrefs {
     #[serde(default)]
     pub brightness: i32,
     #[serde(default)]
+    pub gamma: i32,
+    #[serde(default)]
     pub mirror: bool,
     #[serde(default = "default_zoom_percent")]
     pub zoom_percent: i32,
+    #[serde(default)]
+    pub rotate: i32,
+    #[serde(default)]
+    pub sharpen: i32,
     #[serde(default)]
     pub sub_delay: f64,
     #[serde(default)]
@@ -127,8 +157,11 @@ impl Default for PerVideoPrefs {
             saturation: 0,
             contrast: 0,
             brightness: 0,
+            gamma: 0,
             mirror: false,
             zoom_percent: 100,
+            rotate: 0,
+            sharpen: 0,
             sub_delay: 0.0,
             audio_delay: 0.0,
         }
@@ -180,7 +213,7 @@ pub struct DownloadedStreamRecord {
 #[serde(rename_all = "camelCase")]
 pub struct CloudAccount {
     pub id: String,
-    pub provider: String, // gdrive | webdav | smb
+    pub provider: String,
     pub name: String,
     #[serde(default)]
     pub url: String,
@@ -200,15 +233,6 @@ pub struct CloudAccount {
     pub token_expiry_ms: u64,
 }
 
-fn default_lan_port() -> u16 { 8080 }
-
-fn default_theme_engine() -> String { "liquid_glass".to_string() }
-fn default_sub_variant() -> String { "cinema_netflix".to_string() }
-fn default_glass_accent() -> String { "apple_ice".to_string() }
-fn default_view_mode() -> String { "grid".to_string() }
-fn default_folder_sort() -> String { "name_asc".to_string() }
-fn default_ota_repo() -> String { "Melbournejr/ProPlayVideo-Desktop".to_string() }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoBookmark {
@@ -218,6 +242,14 @@ pub struct VideoBookmark {
     #[serde(default)]
     pub created_at_ms: u64,
 }
+
+fn default_lan_port() -> u16 { 8080 }
+fn default_theme_engine() -> String { "liquid_glass".to_string() }
+fn default_sub_variant() -> String { "cinema_netflix".to_string() }
+fn default_glass_accent() -> String { "apple_ice".to_string() }
+fn default_view_mode() -> String { "grid".to_string() }
+fn default_folder_sort() -> String { "name_asc".to_string() }
+fn default_ota_repo() -> String { "Melbournejr/ProPlayVideo-Desktop".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -314,13 +346,13 @@ pub fn load_persisted_state() -> AppPersistedState {
             if parsed.folder_sort.is_empty() { parsed.folder_sort = default_folder_sort(); }
             if parsed.video_view_mode.is_empty() { parsed.video_view_mode = default_view_mode(); }
             if parsed.ota_repo.is_empty() { parsed.ota_repo = default_ota_repo(); }
+            if parsed.lan_server_port == 0 { parsed.lan_server_port = default_lan_port(); }
             if parsed.global_prefs.eq_bands.len() != 5 {
                 parsed.global_prefs.eq_bands = default_eq_bands();
             }
             if parsed.global_prefs.sub_color.is_empty() {
                 parsed.global_prefs.sub_color = default_sub_color();
             }
-            if parsed.lan_server_port == 0 { parsed.lan_server_port = default_lan_port(); }
             if parsed.global_prefs.aspect_mode.is_empty() {
                 parsed.global_prefs.aspect_mode = default_aspect_mode();
             }
@@ -334,6 +366,33 @@ pub fn save_persisted_state(state: &AppPersistedState) -> Result<(), String> {
     let file = app_data_dir().join("desktop_state.json");
     let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
     std::fs::write(file, json).map_err(|e| e.to_string())
+}
+
+pub fn load_library_cache() -> Option<LibraryScanResult> {
+    let file = app_data_dir().join("library_cache.json");
+    let text = std::fs::read_to_string(file).ok()?;
+    serde_json::from_str::<LibraryScanResult>(&text).ok()
+}
+
+fn save_library_cache(res: &LibraryScanResult) {
+    let file = app_data_dir().join("library_cache.json");
+    if let Ok(json) = serde_json::to_string(res) {
+        let _ = std::fs::write(file, json);
+    }
+}
+
+fn should_skip_dir(entry: &DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_dir() {
+        return false;
+    }
+    let Some(name) = entry.file_name().to_str() else {
+        return false;
+    };
+    let lower = name.to_lowercase();
+    if lower.starts_with('.') || lower.starts_with('$') {
+        return true;
+    }
+    IGNORED_DIRS.contains(&lower.as_str())
 }
 
 pub fn scan_local_videos(custom_folders: &[String]) -> LibraryScanResult {
@@ -354,7 +413,12 @@ pub fn scan_local_videos(custom_folders: &[String]) -> LibraryScanResult {
 
     for root in &roots {
         if !root.exists() { continue; }
-        for entry in WalkDir::new(root).max_depth(4).into_iter().filter_map(|e| e.ok()) {
+        let iter = WalkDir::new(root)
+            .max_depth(4)
+            .into_iter()
+            .filter_entry(|e| !should_skip_dir(e));
+
+        for entry in iter.filter_map(|e| e.ok()) {
             let path = entry.path();
             if !path.is_file() { continue; }
             let ext = path
@@ -421,9 +485,11 @@ pub fn scan_local_videos(custom_folders: &[String]) -> LibraryScanResult {
     let mut folders: Vec<DesktopFolderSummary> = folder_map.into_values().collect();
     folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
-    LibraryScanResult {
+    let res = LibraryScanResult {
         videos,
         folders,
         scan_roots: roots.into_iter().map(|p| p.to_string_lossy().to_string()).collect(),
-    }
+    };
+    save_library_cache(&res);
+    res
 }

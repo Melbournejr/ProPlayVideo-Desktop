@@ -40,6 +40,10 @@ pub struct PlaybackInitOptions {
     pub volume: f64,
     #[serde(default = "def_true")]
     pub audio_downmix_stereo: bool,
+    #[serde(default = "def_true")]
+    pub eq_enabled: bool,
+    #[serde(default)]
+    pub night_mode: bool,
     #[serde(default = "def_eq")]
     pub eq_bands: Vec<f32>,
     #[serde(default = "def_true")]
@@ -63,9 +67,15 @@ pub struct PlaybackInitOptions {
     #[serde(default)]
     pub brightness: i32,
     #[serde(default)]
+    pub gamma: i32,
+    #[serde(default)]
     pub mirror: bool,
     #[serde(default = "def_zoom")]
     pub zoom_percent: i32,
+    #[serde(default)]
+    pub rotate: i32,
+    #[serde(default)]
+    pub sharpen: i32,
     #[serde(default)]
     pub sub_delay: f64,
     #[serde(default)]
@@ -85,6 +95,8 @@ impl Default for PlaybackInitOptions {
         Self {
             volume: 100.0,
             audio_downmix_stereo: true,
+            eq_enabled: true,
+            night_mode: false,
             eq_bands: vec![0.0; 5],
             sub_visible: true,
             sub_scale: 1.0,
@@ -96,8 +108,11 @@ impl Default for PlaybackInitOptions {
             saturation: 0,
             contrast: 0,
             brightness: 0,
+            gamma: 0,
             mirror: false,
             zoom_percent: 100,
+            rotate: 0,
+            sharpen: 0,
             sub_delay: 0.0,
             audio_delay: 0.0,
         }
@@ -122,13 +137,18 @@ pub struct PlayerSnapshot {
     pub saturation: i32,
     pub contrast: i32,
     pub brightness: i32,
+    pub gamma: i32,
     pub mirror: bool,
     pub zoom_percent: i32,
+    pub rotate: i32,
+    pub sharpen: i32,
     pub sub_visible: bool,
     pub sub_scale: f64,
     pub sub_color: String,
     pub sub_delay: f64,
     pub audio_delay: f64,
+    pub eq_enabled: bool,
+    pub night_mode: bool,
     pub eq_bands: Vec<f32>,
     pub aspect_mode: String,
     pub eof_reached: bool,
@@ -154,13 +174,18 @@ impl Default for PlayerSnapshot {
             saturation: 0,
             contrast: 0,
             brightness: 0,
+            gamma: 0,
             mirror: false,
             zoom_percent: 100,
+            rotate: 0,
+            sharpen: 0,
             sub_visible: true,
             sub_scale: 1.0,
             sub_color: "#FFFFFF".to_string(),
             sub_delay: 0.0,
             audio_delay: 0.0,
+            eq_enabled: true,
+            night_mode: false,
             eq_bands: vec![0.0; 5],
             aspect_mode: "fit".to_string(),
             eof_reached: false,
@@ -172,21 +197,29 @@ impl Default for PlayerSnapshot {
 
 struct MpvStateInner {
     mpv: Option<MpvHandle>,
+    applied_once: bool,
     active: bool,
     is_mini_player: bool,
     saved_normal_size: (f64, f64),
+    volume: f64,
+    speed: f64,
     ab_loop_a: Option<f64>,
     ab_loop_b: Option<f64>,
     saturation: i32,
     contrast: i32,
     brightness: i32,
+    gamma: i32,
     mirror: bool,
     zoom_percent: i32,
+    rotate: i32,
+    sharpen: i32,
     sub_visible: bool,
     sub_scale: f64,
     sub_color: String,
     sub_delay: f64,
     audio_delay: f64,
+    eq_enabled: bool,
+    night_mode: bool,
     eq_bands: Vec<f32>,
     aspect_mode: String,
     audio_downmix_stereo: bool,
@@ -201,21 +234,29 @@ impl Default for MpvStateInner {
     fn default() -> Self {
         Self {
             mpv: None,
+            applied_once: false,
             active: false,
             is_mini_player: false,
             saved_normal_size: (1220.0, 760.0),
+            volume: 100.0,
+            speed: 1.0,
             ab_loop_a: None,
             ab_loop_b: None,
             saturation: 0,
             contrast: 0,
             brightness: 0,
+            gamma: 0,
             mirror: false,
             zoom_percent: 100,
+            rotate: 0,
+            sharpen: 0,
             sub_visible: true,
             sub_scale: 1.0,
             sub_color: "#FFFFFF".to_string(),
             sub_delay: 0.0,
             audio_delay: 0.0,
+            eq_enabled: true,
+            night_mode: false,
             eq_bands: vec![0.0, 0.0, 0.0, 0.0, 0.0],
             aspect_mode: "fit".to_string(),
             audio_downmix_stereo: true,
@@ -263,37 +304,58 @@ fn collect_audio_tracks(mpv: &MpvHandle) -> Vec<AudioTrackInfo> {
     out
 }
 
-fn apply_eq_to_mpv(mpv: &MpvHandle, norm: &[f32]) {
+fn normalize_rotate(deg: i32) -> i32 {
+    let m = ((deg % 360) + 360) % 360;
+    match m {
+        90 | 180 | 270 => m,
+        _ => 0,
+    }
+}
+
+fn apply_audio_filters_to_mpv(mpv: &MpvHandle, eq_enabled: bool, norm: &[f32], night_mode: bool) {
     let freqs = [60, 230, 910, 3600, 14000];
-    let is_flat = norm.iter().all(|g| g.abs() < 0.2);
-    if is_flat {
+    let mut chain: Vec<String> = Vec::new();
+    let eq_active = eq_enabled && !norm.iter().all(|g| g.abs() < 0.2);
+    if eq_active {
+        for (f, g) in freqs.iter().zip(norm.iter()) {
+            if g.abs() >= 0.2 {
+                chain.push(format!("equalizer=f={f}:width_type=o:w=1:g={g:.1}"));
+            }
+        }
+    }
+    if night_mode {
+        chain.push("dynaudnorm=f=150:g=15:p=0.9:m=10".to_string());
+    }
+    if chain.is_empty() {
         let _ = mpv.set_string("af", "");
     } else {
-        let chain: Vec<String> = freqs
-            .iter()
-            .zip(norm.iter())
-            .map(|(f, g)| format!("equalizer=f={f}:width_type=o:w=1:g={g:.1}"))
-            .collect();
         let af = format!("lavfi=[{}]", chain.join(","));
         let _ = mpv.set_string("af", &af);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_video_filters_to_mpv(
     mpv: &MpvHandle,
     sat: i32,
     con: i32,
     bri: i32,
+    gamma: i32,
     mirror: bool,
     zoom: i32,
+    rotate: i32,
+    sharpen: i32,
     aspect_mode: &str,
 ) {
     let _ = mpv.set_double("saturation", sat as f64);
     let _ = mpv.set_double("contrast", con as f64);
     let _ = mpv.set_double("brightness", bri as f64);
+    let _ = mpv.set_double("gamma", gamma as f64);
     let _ = mpv.set_string("vf", if mirror { "hflip" } else { "" });
     let log2_zoom = (zoom as f64 / 100.0).log2();
     let _ = mpv.set_double("video-zoom", log2_zoom);
+    let _ = mpv.set_string("video-rotate", &rotate.to_string());
+    let _ = mpv.set_double("sharpen", (sharpen as f64) / 50.0);
 
     match aspect_mode {
         "zoom" => {
@@ -318,6 +380,7 @@ impl PlayerController {
             let _ = std::fs::create_dir_all(&shader_dir);
             let shader_str = shader_dir.to_string_lossy().to_string();
             inner.mpv = Some(MpvHandle::new(wid, Some(&shader_str))?);
+            inner.applied_once = false;
         }
         Ok(inner.mpv.as_ref().unwrap())
     }
@@ -341,6 +404,8 @@ impl PlayerController {
         let vol = opts.volume.clamp(0.0, 200.0);
         let spd = opts.speed.clamp(0.25, 4.0);
         let downmix = opts.audio_downmix_stereo;
+        let eq_enabled = opts.eq_enabled;
+        let night_mode = opts.night_mode;
         let eq_norm: Vec<f32> = (0..5)
             .map(|i| opts.eq_bands.get(i).copied().unwrap_or(0.0).clamp(-12.0, 12.0))
             .collect();
@@ -359,8 +424,11 @@ impl PlayerController {
         let sat = opts.saturation.clamp(-100, 100);
         let con = opts.contrast.clamp(-100, 100);
         let bri = opts.brightness.clamp(-100, 100);
+        let gamma = opts.gamma.clamp(-100, 100);
         let mirror = opts.mirror;
         let zoom = opts.zoom_percent.clamp(100, 400);
+        let rotate = normalize_rotate(opts.rotate);
+        let sharpen = opts.sharpen.clamp(0, 100);
         let sub_delay = opts.sub_delay.clamp(-30.0, 30.0);
         let audio_delay = opts.audio_delay.clamp(-10.0, 10.0);
         let aid_str = match opts.audio_track_id {
@@ -369,19 +437,63 @@ impl PlayerController {
         };
         let resume_val = if start_sec > 2.0 { Some(start_sec) } else { None };
 
+        // Chi gui cac property thay doi de tranh dung lai bo loc lavfi/vf gay tre khi chuyen video
+        let fresh = !inner.applied_once || inner.mpv.is_none();
+        let need_vol = fresh || (inner.volume - vol).abs() > 0.1;
+        let need_spd = fresh || (inner.speed - spd).abs() > 0.005;
+        let need_downmix = fresh || inner.audio_downmix_stereo != downmix;
+        let need_af = fresh
+            || inner.eq_enabled != eq_enabled
+            || inner.night_mode != night_mode
+            || inner.eq_bands != eq_norm;
+        let need_sub = fresh
+            || inner.sub_visible != sub_vis
+            || (inner.sub_scale - sub_sc).abs() > 0.01
+            || inner.sub_color != sub_col;
+        let need_sub_delay = fresh || (inner.sub_delay - sub_delay).abs() > 0.005;
+        let need_audio_delay = fresh || (inner.audio_delay - audio_delay).abs() > 0.005;
+        let need_vf = fresh
+            || inner.saturation != sat
+            || inner.contrast != con
+            || inner.brightness != bri
+            || inner.gamma != gamma
+            || inner.mirror != mirror
+            || inner.zoom_percent != zoom
+            || inner.rotate != rotate
+            || inner.sharpen != sharpen
+            || inner.aspect_mode != aspect;
+
         {
             let mpv = Self::ensure_mpv_by_wid(&mut inner, wid)?;
-            let _ = mpv.set_double("volume", vol);
-            let _ = mpv.set_double("speed", spd);
+            if need_vol {
+                let _ = mpv.set_double("volume", vol);
+            }
+            if need_spd {
+                let _ = mpv.set_double("speed", spd);
+            }
             let _ = mpv.set_string("aid", &aid_str);
-            let _ = mpv.set_string("audio-channels", if downmix { "stereo" } else { "auto-safe" });
-            apply_eq_to_mpv(mpv, &eq_norm);
-            let _ = mpv.set_flag("sub-visibility", sub_vis);
-            let _ = mpv.set_double("sub-scale", sub_sc);
-            let _ = mpv.set_string("sub-color", &sub_col);
-            let _ = mpv.set_double("sub-delay", sub_delay);
-            let _ = mpv.set_double("audio-delay", audio_delay);
-            apply_video_filters_to_mpv(mpv, sat, con, bri, mirror, zoom, &aspect);
+            if need_downmix {
+                let _ = mpv.set_string("audio-channels", if downmix { "stereo" } else { "auto-safe" });
+            }
+            if need_af {
+                apply_audio_filters_to_mpv(mpv, eq_enabled, &eq_norm, night_mode);
+            }
+            if need_sub {
+                let _ = mpv.set_flag("sub-visibility", sub_vis);
+                let _ = mpv.set_double("sub-scale", sub_sc);
+                let _ = mpv.set_string("sub-color", &sub_col);
+            }
+            if need_sub_delay {
+                let _ = mpv.set_double("sub-delay", sub_delay);
+            }
+            if need_audio_delay {
+                let _ = mpv.set_double("audio-delay", audio_delay);
+            }
+            if need_vf {
+                apply_video_filters_to_mpv(
+                    mpv, sat, con, bri, gamma, mirror, zoom, rotate, sharpen, &aspect,
+                );
+            }
             let _ = mpv.set_string("ab-loop-a", "no");
             let _ = mpv.set_string("ab-loop-b", "no");
             if let Some(sec) = resume_val {
@@ -393,20 +505,28 @@ impl PlayerController {
             let _ = mpv.set_flag("pause", false);
         }
 
+        inner.applied_once = true;
         inner.active = true;
         inner.current_target = target.to_string();
+        inner.volume = vol;
+        inner.speed = spd;
         inner.ab_loop_a = None;
         inner.ab_loop_b = None;
         inner.saturation = sat;
         inner.contrast = con;
         inner.brightness = bri;
+        inner.gamma = gamma;
         inner.mirror = mirror;
         inner.zoom_percent = zoom;
+        inner.rotate = rotate;
+        inner.sharpen = sharpen;
         inner.sub_visible = sub_vis;
         inner.sub_scale = sub_sc;
         inner.sub_color = sub_col;
         inner.sub_delay = sub_delay;
         inner.audio_delay = audio_delay;
+        inner.eq_enabled = eq_enabled;
+        inner.night_mode = night_mode;
         inner.eq_bands = eq_norm;
         inner.aspect_mode = aspect;
         inner.audio_downmix_stereo = downmix;
@@ -424,13 +544,18 @@ impl PlayerController {
             cached.saturation = sat;
             cached.contrast = con;
             cached.brightness = bri;
+            cached.gamma = gamma;
             cached.mirror = mirror;
             cached.zoom_percent = zoom;
+            cached.rotate = rotate;
+            cached.sharpen = sharpen;
             cached.sub_visible = sub_vis;
             cached.sub_scale = sub_sc;
             cached.sub_color = inner.sub_color.clone();
             cached.sub_delay = sub_delay;
             cached.audio_delay = audio_delay;
+            cached.eq_enabled = eq_enabled;
+            cached.night_mode = night_mode;
             cached.eq_bands = inner.eq_bands.clone();
             cached.aspect_mode = inner.aspect_mode.clone();
             cached.audio_downmix_stereo = downmix;
@@ -533,15 +658,25 @@ impl PlayerController {
     }
 
     pub fn set_volume(&self, vol: f64) -> Result<(), String> {
-        let inner = self.inner.lock().map_err(|e| e.to_string())?;
-        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
-        mpv.set_double("volume", vol.clamp(0.0, 200.0))
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let clamped = vol.clamp(0.0, 200.0);
+        {
+            let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+            mpv.set_double("volume", clamped)?;
+        }
+        inner.volume = clamped;
+        Ok(())
     }
 
     pub fn set_speed(&self, speed: f64) -> Result<(), String> {
-        let inner = self.inner.lock().map_err(|e| e.to_string())?;
-        let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
-        mpv.set_double("speed", speed.clamp(0.25, 4.0))
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        let clamped = speed.clamp(0.25, 4.0);
+        {
+            let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
+            mpv.set_double("speed", clamped)?;
+        }
+        inner.speed = clamped;
+        Ok(())
     }
 
     pub fn set_sub_delay(&self, delay_sec: f64) -> Result<(), String> {
@@ -626,44 +761,69 @@ impl PlayerController {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_video_filters(
         &self,
         saturation: i32,
         contrast: i32,
         brightness: i32,
+        gamma: i32,
         mirror: bool,
         zoom_percent: i32,
+        rotate: i32,
+        sharpen: i32,
         aspect_mode: &str,
     ) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
         let sat = saturation.clamp(-100, 100);
         let con = contrast.clamp(-100, 100);
         let bri = brightness.clamp(-100, 100);
+        let gam = gamma.clamp(-100, 100);
         let z = zoom_percent.clamp(100, 400);
+        let rot = normalize_rotate(rotate);
+        let shp = sharpen.clamp(0, 100);
         {
             let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
-            apply_video_filters_to_mpv(mpv, sat, con, bri, mirror, z, aspect_mode);
+            apply_video_filters_to_mpv(mpv, sat, con, bri, gam, mirror, z, rot, shp, aspect_mode);
         }
         inner.saturation = sat;
         inner.contrast = con;
         inner.brightness = bri;
+        inner.gamma = gam;
         inner.mirror = mirror;
         inner.zoom_percent = z;
+        inner.rotate = rot;
+        inner.sharpen = shp;
         inner.aspect_mode = aspect_mode.to_string();
         Ok(())
     }
 
-    pub fn set_eq_bands(&self, bands: Vec<f32>) -> Result<(), String> {
+    pub fn set_audio_filters(
+        &self,
+        eq_enabled: bool,
+        bands: Vec<f32>,
+        night_mode: bool,
+    ) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
         let norm: Vec<f32> = (0..5)
             .map(|i| bands.get(i).copied().unwrap_or(0.0).clamp(-12.0, 12.0))
             .collect();
         {
             let mpv = inner.mpv.as_ref().ok_or("Player ch\u{01B0}a kh\u{1EDF}i t\u{1EA1}o")?;
-            apply_eq_to_mpv(mpv, &norm);
+            apply_audio_filters_to_mpv(mpv, eq_enabled, &norm, night_mode);
         }
+        inner.eq_enabled = eq_enabled;
         inner.eq_bands = norm;
+        inner.night_mode = night_mode;
         Ok(())
+    }
+
+    pub fn set_eq_bands(&self, bands: Vec<f32>) -> Result<(), String> {
+        let (eq_enabled, night_mode) = {
+            let inner = self.inner.lock().map_err(|e| e.to_string())?;
+            (inner.eq_enabled, inner.night_mode)
+        };
+        self.set_audio_filters(eq_enabled, bands, night_mode)
     }
 
     pub fn set_subtitle_style(&self, visible: bool, scale: f64, color: &str) -> Result<(), String> {
@@ -849,13 +1009,18 @@ impl PlayerController {
             saturation: inner.saturation,
             contrast: inner.contrast,
             brightness: inner.brightness,
+            gamma: inner.gamma,
             mirror: inner.mirror,
             zoom_percent: inner.zoom_percent,
+            rotate: inner.rotate,
+            sharpen: inner.sharpen,
             sub_visible: inner.sub_visible,
             sub_scale: inner.sub_scale,
             sub_color: inner.sub_color.clone(),
             sub_delay: inner.sub_delay,
             audio_delay: inner.audio_delay,
+            eq_enabled: inner.eq_enabled,
+            night_mode: inner.night_mode,
             eq_bands: inner.eq_bands.clone(),
             aspect_mode: inner.aspect_mode.clone(),
             eof_reached: eof,
