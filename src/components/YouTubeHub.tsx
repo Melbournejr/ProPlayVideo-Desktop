@@ -274,19 +274,39 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
             </button>
 
             {engine?.loggedIn ? (
-              <button
-                className="pill-btn danger"
-                style={{ height: 30, fontSize: 11.5 }}
-                onClick={async () => {
-                  await invoke("yt_logout").catch(() => {});
-                  setLoginWindowOpened(false);
-                  await refreshEngine();
-                  flashMsg("\u0110\u00E3 \u0111\u0103ng xu\u1EA5t kh\u1ECFi t\u00E0i kho\u1EA3n Google");
-                }}
-              >
-                <LogOut size={12} />
-                <span>{"\u0110\u0103ng xu\u1EA5t"}</span>
-              </button>
+              <>
+                <button
+                  className="pill-btn"
+                  style={{ height: 30, fontSize: 11.5 }}
+                  title="L\u00E0m m\u1EDBi cookie Google t\u1EEB WebView2 kh\u00F4ng c\u1EA7n \u0111\u0103ng nh\u1EADp l\u1EA1i"
+                  onClick={async () => {
+                    try {
+                      flashMsg("\u0110ang l\u00E0m m\u1EDBi phi\u00EAn Google...");
+                      const cnt = await invoke<number>("yt_refresh_session");
+                      await refreshEngine();
+                      flashMsg(`\u0110\u00E3 l\u00E0m m\u1EDBi phi\u00EAn Google (${cnt} cookies)`);
+                    } catch (e) {
+                      setErrMsg(String(e));
+                    }
+                  }}
+                >
+                  <RefreshCw size={12} />
+                  <span>{"L\u00E0m m\u1EDBi phi\u00EAn"}</span>
+                </button>
+                <button
+                  className="pill-btn danger"
+                  style={{ height: 30, fontSize: 11.5 }}
+                  onClick={async () => {
+                    await invoke("yt_logout").catch(() => {});
+                    setLoginWindowOpened(false);
+                    await refreshEngine();
+                    flashMsg("\u0110\u00E3 \u0111\u0103ng xu\u1EA5t kh\u1ECFi t\u00E0i kho\u1EA3n Google");
+                  }}
+                >
+                  <LogOut size={12} />
+                  <span>{"\u0110\u0103ng xu\u1EA5t"}</span>
+                </button>
+              </>
             ) : (
               <>
                 <button

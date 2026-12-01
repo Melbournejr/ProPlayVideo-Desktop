@@ -584,7 +584,13 @@ async fn yt_fetch_feed(
 }
 
 #[tauri::command]
+async fn yt_refresh_session(app: AppHandle) -> Result<usize, String> {
+    yt_auth::silent_refresh_cookies(app).await
+}
+
+#[tauri::command]
 async fn yt_resolve_video(
+    app: AppHandle,
     yt: State<'_, YouTubeManager>,
     cm: State<'_, CloudManager>,
     url: String,
@@ -593,7 +599,7 @@ async fn yt_resolve_video(
     let yt_mgr = yt.inner().clone();
     let cm_mgr = cm.inner().clone();
     yt_mgr
-        .resolve_video(&cm_mgr, url, force_refresh.unwrap_or(false))
+        .resolve_video(&app, &cm_mgr, url, force_refresh.unwrap_or(false))
         .await
 }
 
@@ -1072,6 +1078,7 @@ pub fn run() {
             yt_close_login_window,
             yt_capture_login_cookies,
             yt_import_cookies_file,
+            yt_refresh_session,
             yt_logout,
             yt_search,
             yt_fetch_feed,

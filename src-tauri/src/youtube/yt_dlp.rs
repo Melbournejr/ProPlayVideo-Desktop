@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::AppHandle;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -461,7 +462,7 @@ async fn probe_url_detailed(
     headers: &[(String, String)],
     is_hls: bool,
 ) -> Result<(), String> {
-    let mut req = client.get(url).timeout(Duration::from_secs(7));
+    let mut req = client.get(url).timeout(Duration::from_secs(4));
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("range")
             || k.eq_ignore_ascii_case("host")
@@ -472,7 +473,7 @@ async fn probe_url_detailed(
         req = req.header(k.as_str(), v.as_str());
     }
     if !is_hls {
-        req = req.header("Range", "bytes=0-16383");
+        req = req.header("Range", "bytes=0-1023");
     }
     let resp = req.send().await.map_err(|e| format!("Net: {e}"))?;
     let code = resp.status().as_u16();
@@ -491,8 +492,8 @@ async fn probe_url_detailed(
         if let Some(seg_url) = extract_first_hls_segment(text) {
             let mut seg_req = client
                 .get(&seg_url)
-                .header("Range", "bytes=0-8191")
-                .timeout(Duration::from_secs(6));
+                .header("Range", "bytes=0-1023")
+                .timeout(Duration::from_secs(4));
             for (k, v) in headers {
                 if k.eq_ignore_ascii_case("range")
                     || k.eq_ignore_ascii_case("host")
@@ -595,7 +596,7 @@ async fn fetch_sponsor_segments(video_id: &str) -> Vec<SponsorSegment> {
         return Vec::new();
     }
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(2))
         .user_agent("VideoPlayerProDesktop/1.0")
         .build()
     {
@@ -732,9 +733,12 @@ fn run_yt_dlp_json(args: &[&str], use_cookies: bool) -> Result<String, String> {
     }
 
     let cookie_guard = TempCookieGuard::new(use_cookies);
+    let cache_dir = app_data_dir().join("youtube").join("ytdlp_cache");
+    let _ = std::fs::create_dir_all(&cache_dir);
     let mut cmd = new_hidden_command(&bin);
     attach_bin_path_and_js_runtime(&mut cmd);
-    cmd.args(["--no-warnings", "--force-ipv4", "--socket-timeout", "15"]);
+    cmd.arg("--cache-dir").arg(&cache_dir);
+    cmd.args(["--no-warnings", "--force-ipv4", "--socket-timeout", "12"]);
     if let Some(ref tmp_cookie) = cookie_guard.path {
         cmd.arg("--cookies").arg(tmp_cookie);
     }
@@ -1402,8 +1406,28 @@ impl YouTubeManager {
         .map_err(|e| e.to_string())?
     }
 
+    fn run_extract_candidates(
+        url: &str,
+        extractor_args: &str,
+        use_cookies: bool,
+    ) -> Result<ParsedYtDlpCandidates, String> {
+        let j = run_yt_dlp_json(
+            &[
+                "-J",
+                "--skip-download",
+                "--no-playlist",
+                "--extractor-args",
+                extractor_args,
+                url,
+            ],
+            use_cookies,
+        )?;
+        parse_yt_dlp_candidates(&j)
+    }
+
     pub async fn resolve_video(
         &self,
+        app: &AppHandle,
         cm: &CloudManager,
         url: String,
         force_refresh: bool,
@@ -1428,48 +1452,84 @@ impl YouTubeManager {
         let use_cookies = is_logged_in();
         let clean_for_dlp = clean.clone();
 
+        // Luot 1 (sieu nhanh): 1 client duy nhat + bo qua tai trang watch HTML de tranh loi "The page needs to be reloaded."
         let dlp_fut = tauri::async_runtime::spawn_blocking(move || {
-            let extractor = if use_cookies {
-                "youtube:player_client=tv,web_safari,web;skip=translated_subs"
-            } else {
-                "youtube:player_client=android_vr,tv_simply,web_safari,web;skip=translated_subs"
-            };
-            let first = run_yt_dlp_json(
-                &[
-                    "-J",
-                    "--skip-download",
-                    "--no-playlist",
-                    "--extractor-args",
-                    extractor,
+            if use_cookies {
+                match Self::run_extract_candidates(
                     &clean_for_dlp,
-                ],
-                use_cookies,
-            );
-            match first {
-                Ok(j) => match parse_yt_dlp_candidates(&j) {
+                    "youtube:player_client=tv;player_skip=webpage,configs;skip=translated_subs",
+                    true,
+                ) {
                     Ok(c) => Ok(c),
-                    Err(e1) => {
-                        let second = run_yt_dlp_json(
-                            &[
-                                "-J",
-                                "--skip-download",
-                                "--no-playlist",
-                                "--extractor-args",
-                                "youtube:skip=translated_subs",
-                                &clean_for_dlp,
-                            ],
-                            use_cookies,
-                        )?;
-                        parse_yt_dlp_candidates(&second).map_err(|_| e1)
-                    }
-                },
-                Err(e1) => Err(e1),
+                    Err(e1) => Self::run_extract_candidates(
+                        &clean_for_dlp,
+                        "youtube:player_client=mweb,web_safari;player_skip=webpage;skip=translated_subs",
+                        true,
+                    )
+                    .map_err(|_| e1),
+                }
+            } else {
+                Self::run_extract_candidates(
+                    &clean_for_dlp,
+                    "youtube:player_client=android_vr,tv_simply;player_skip=webpage,configs;skip=translated_subs",
+                    false,
+                )
             }
         });
 
         let sb_fut = fetch_sponsor_segments(&vid_id);
         let (dlp_res, sponsor_segs) = tokio::join!(dlp_fut, sb_fut);
-        let parsed = dlp_res.map_err(|e| e.to_string())??;
+        let mut parsed_res = dlp_res.map_err(|e| e.to_string())?;
+
+        // Neu cookie bi het han/xoay vong -> tu dong lam moi ngam tu WebView2 roi thu lai 1 lan
+        if parsed_res.is_err() && use_cookies {
+            if crate::youtube::auth::silent_refresh_cookies(app.clone()).await.is_ok() {
+                let retry_url = clean.clone();
+                let retry_res = tauri::async_runtime::spawn_blocking(move || {
+                    Self::run_extract_candidates(
+                        &retry_url,
+                        "youtube:player_client=tv;player_skip=webpage,configs;skip=translated_subs",
+                        true,
+                    )
+                    .or_else(|_| {
+                        Self::run_extract_candidates(
+                            &retry_url,
+                            "youtube:player_client=mweb,web_safari;player_skip=webpage;skip=translated_subs",
+                            true,
+                        )
+                    })
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                if retry_res.is_ok() {
+                    parsed_res = retry_res;
+                }
+            }
+        }
+
+        // Du phong cuoi cung (che do khach khong gui cookie neu phien dang nhap van loi)
+        if parsed_res.is_err() && use_cookies {
+            let guest_url = clean.clone();
+            if let Ok(Ok(guest_parsed)) = tauri::async_runtime::spawn_blocking(move || {
+                Self::run_extract_candidates(
+                    &guest_url,
+                    "youtube:player_client=android_vr,tv_simply;player_skip=webpage,configs;skip=translated_subs",
+                    false,
+                )
+            })
+            .await
+            {
+                parsed_res = Ok(guest_parsed);
+            }
+        }
+
+        let parsed = parsed_res.map_err(|e| {
+            if e.contains("reloaded") {
+                format!("{e} (Phi\u{00EA}n Google h\u{1EBF}t h\u{1EA1}n - b\u{1EA5}m 'L\u{00E0}m m\u{1EDB}i phi\u{00EA}n' ho\u{1EB7}c \u{0110}\u{0103}ng nh\u{1EAD}p l\u{1EA1}i)")
+            } else {
+                e
+            }
+        })?;
 
         let qualities = select_working_qualities(
             cm,

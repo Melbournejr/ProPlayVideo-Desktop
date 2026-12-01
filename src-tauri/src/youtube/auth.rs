@@ -1,6 +1,7 @@
 use crate::library::scanner::app_data_dir;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 pub fn youtube_data_dir() -> PathBuf {
@@ -24,7 +25,6 @@ pub fn is_logged_in() -> bool {
     false
 }
 
-/// Tu dong sua lai dinh dang domain Netscape cho tep yt_cookies.txt da luu truoc do
 pub fn repair_saved_cookies_if_needed() {
     let p = yt_cookies_path();
     let Ok(text) = std::fs::read_to_string(&p) else {
@@ -86,6 +86,9 @@ pub fn open_login_window(app: &AppHandle) -> Result<(), String> {
 
 pub fn close_login_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("yt_login") {
+        let _ = win.destroy();
+    }
+    if let Some(win) = app.get_webview_window("yt_refresh") {
         let _ = win.destroy();
     }
 }
@@ -179,6 +182,33 @@ pub fn capture_login_cookies_from_window(
     Ok(dedup.len())
 }
 
+/// Tu dong lam moi cookie YouTube ngam tu ho so WebView2 da dang nhap san
+pub async fn silent_refresh_cookies(app: AppHandle) -> Result<usize, String> {
+    if let Some(old) = app.get_webview_window("yt_refresh") {
+        let _ = old.destroy();
+    }
+    let url = Url::parse("https://www.youtube.com/").map_err(|e| e.to_string())?;
+    {
+        let _win = WebviewWindowBuilder::new(&app, "yt_refresh", WebviewUrl::External(url))
+            .title("Refreshing YouTube Session")
+            .inner_size(800.0, 600.0)
+            .visible(false)
+            .skip_taskbar(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    if let Some(win) = app.get_webview_window("yt_refresh") {
+        let res = capture_login_cookies_from_window(&win, true);
+        if res.is_err() {
+            let _ = win.destroy();
+        }
+        res
+    } else {
+        Err("Kh\u{00F4}ng th\u{1EC3} l\u{00E0}m m\u{1EDB}i phi\u{00EA}n Google".to_string())
+    }
+}
+
 pub fn capture_login_cookies(app: &AppHandle) -> Result<usize, String> {
     let win = app.get_webview_window("yt_login").ok_or_else(|| {
         "C\u{1EED}a s\u{1ED5} \u{0111}\u{0103}ng nh\u{1EAD}p Google ch\u{01B0}a \u{0111}\u{01B0}\u{1EE3}c m\u{1EDF}. H\u{00E3}y b\u{1EA5}m '\u{0110}\u{0103}ng nh\u{1EAD}p Google' tr\u{01B0}\u{1EDB}c.".to_string()
@@ -211,9 +241,6 @@ pub fn logout(app: &AppHandle) -> Result<(), String> {
     if p.exists() {
         let _ = std::fs::remove_file(&p);
     }
-    if let Some(win) = app.get_webview_window("yt_login") {
-        let _ = win.clear_all_browsing_data();
-        let _ = win.destroy();
-    }
+    close_login_window(app);
     Ok(())
 }
