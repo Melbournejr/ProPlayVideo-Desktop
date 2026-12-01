@@ -524,8 +524,11 @@ fn vault_get_op_progress(vm: State<'_, VaultManager>) -> VaultOpProgress {
 
 // --- YouTube Commands (yt-dlp + WebView2 Login + SponsorBlock) ---
 #[tauri::command]
-fn yt_get_engine_status(yt: State<'_, YouTubeManager>) -> YtEngineStatus {
-    yt.get_engine_status()
+async fn yt_get_engine_status(yt: State<'_, YouTubeManager>) -> Result<YtEngineStatus, String> {
+    let mgr = yt.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.get_engine_status())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -537,12 +540,18 @@ fn yt_install_or_update_engine(
 }
 
 #[tauri::command]
-fn yt_open_login_window(app: AppHandle) -> Result<(), String> {
+async fn yt_open_login_window(app: AppHandle) -> Result<(), String> {
     yt_auth::open_login_window(&app)
 }
 
 #[tauri::command]
-fn yt_capture_login_cookies(app: AppHandle) -> Result<usize, String> {
+async fn yt_close_login_window(app: AppHandle) -> Result<(), String> {
+    yt_auth::close_login_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn yt_capture_login_cookies(app: AppHandle) -> Result<usize, String> {
     yt_auth::capture_login_cookies(&app)
 }
 
@@ -879,8 +888,13 @@ fn win_start_resize(window: WebviewWindow, direction: String) -> Result<(), Stri
 }
 
 #[tauri::command]
-fn win_close(window: WebviewWindow) {
-    let _ = window.close();
+fn win_close(app: AppHandle) {
+    let vm = app.state::<VaultManager>();
+    vm.lock();
+    let lan = app.state::<LanServerManager>();
+    lan.stop();
+    yt_auth::close_login_window(&app);
+    app.exit(0);
 }
 
 // --- OTA Commands ---
@@ -937,6 +951,15 @@ pub fn run() {
                     .collect();
                 if !list.is_empty() {
                     let _ = window.emit("native-file-drop", list);
+                }
+            }
+            tauri::WindowEvent::CloseRequested { .. } => {
+                if window.label() == "main" {
+                    let app_h = window.app_handle();
+                    app_h.state::<VaultManager>().lock();
+                    app_h.state::<LanServerManager>().stop();
+                    yt_auth::close_login_window(app_h);
+                    app_h.exit(0);
                 }
             }
             tauri::WindowEvent::Resized(_) => {
@@ -1028,6 +1051,7 @@ pub fn run() {
             yt_get_engine_status,
             yt_install_or_update_engine,
             yt_open_login_window,
+            yt_close_login_window,
             yt_capture_login_cookies,
             yt_import_cookies_file,
             yt_logout,

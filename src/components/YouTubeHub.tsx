@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   CheckCircle2,
@@ -14,7 +14,6 @@ import {
   Play,
   RefreshCw,
   Search,
-  ShieldCheck,
   Trash2,
   Upload,
   UserCheck,
@@ -42,6 +41,12 @@ interface YouTubeHubProps {
 
 type YtSection = "home" | "subs" | "history" | "watchlater" | "search" | "downloads";
 
+// Giu nguyen trang thai khi chuyen sang tab Thu vien / Stream / Cai dat roi quay lai
+let cachedEngineStatus: YtEngineStatus | null = null;
+let cachedSection: YtSection = "home";
+let cachedVideos: YtVideoCard[] = [];
+let cachedQuery = "";
+
 function formatViews(v: number): string {
   if (!v || v <= 0) return "";
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M l\u01B0\u1EE3t xem`;
@@ -59,16 +64,27 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
   onStartYtDownload,
   onRefreshYtDownloads
 }) => {
-  const [engine, setEngine] = useState<YtEngineStatus | null>(null);
+  const [engine, setEngine] = useState<YtEngineStatus | null>(cachedEngineStatus);
   const [mirrorIdx, setMirrorIdx] = useState(0);
-  const [section, setSection] = useState<YtSection>("home");
-  const [queryInput, setQueryInput] = useState("");
-  const [videos, setVideos] = useState<YtVideoCard[]>([]);
+  const [section, setSection] = useState<YtSection>(cachedSection);
+  const [queryInput, setQueryInput] = useState(cachedQuery);
+  const [videos, setVideos] = useState<YtVideoCard[]>(cachedVideos);
   const [loadingList, setLoadingList] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [loginWindowOpened, setLoginWindowOpened] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
+
+  const updateSection = (next: YtSection) => {
+    cachedSection = next;
+    setSection(next);
+  };
+
+  const updateVideos = (next: YtVideoCard[]) => {
+    cachedVideos = next;
+    setVideos(next);
+  };
 
   const flashMsg = (text: string) => {
     setErrMsg(null);
@@ -79,6 +95,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
   const refreshEngine = useCallback(async () => {
     try {
       const st = await invoke<YtEngineStatus>("yt_get_engine_status");
+      cachedEngineStatus = st;
       setEngine(st);
       return st;
     } catch {
@@ -90,7 +107,6 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
     refreshEngine();
   }, [refreshEngine]);
 
-  // Poll yt-dlp download progress when updating
   useEffect(() => {
     if (!engine?.updating) return;
     const id = window.setInterval(async () => {
@@ -102,38 +118,35 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
     return () => window.clearInterval(id);
   }, [engine?.updating, refreshEngine]);
 
-  const loadFeed = useCallback(
-    async (kind: "home" | "subs" | "history" | "watchlater") => {
-      if (!engine?.installed) return;
-      setLoadingList(true);
-      setErrMsg(null);
-      try {
-        const list = await invoke<YtVideoCard[]>("yt_fetch_feed", { feedKind: kind });
-        setVideos(list);
-      } catch (e) {
-        setVideos([]);
-        setErrMsg(String(e));
-      } finally {
-        setLoadingList(false);
-      }
-    },
-    [engine?.installed]
-  );
+  const loadFeed = useCallback(async (kind: "home" | "subs" | "history" | "watchlater") => {
+    const seq = ++reqSeqRef.current;
+    setLoadingList(true);
+    setErrMsg(null);
+    try {
+      const list = await invoke<YtVideoCard[]>("yt_fetch_feed", { feedKind: kind });
+      if (reqSeqRef.current !== seq) return;
+      updateVideos(list);
+    } catch (e) {
+      if (reqSeqRef.current !== seq) return;
+      updateVideos([]);
+      setErrMsg(String(e));
+    } finally {
+      if (reqSeqRef.current === seq) setLoadingList(false);
+    }
+  }, []);
 
-  // Auto-load home feed once engine is ready
+  // Tu dong tai Kham pha 1 lan khi mo tab YouTube lan dau (dung InnerTube nen khong can doi yt-dlp)
   useEffect(() => {
-    if (engine?.installed && section === "home" && videos.length === 0 && !loadingList) {
+    if (section === "home" && videos.length === 0 && !loadingList) {
       loadFeed("home");
     }
-  }, [engine?.installed, engine?.loggedIn]);
+  }, []);
 
   const handleSearchOrOpenUrl = async () => {
     const q = queryInput.trim();
     if (!q) return;
-    if (!engine?.installed) {
-      setErrMsg("H\u00E3y b\u1EA5m 'T\u1EA3i yt-dlp.exe' tr\u01B0\u1EDBc khi s\u1EED d\u1EE5ng YouTube.");
-      return;
-    }
+    cachedQuery = q;
+
     const isDirectVideo =
       /^https?:\/\//i.test(q) &&
       (q.includes("watch?v=") || q.includes("youtu.be/") || q.includes("/shorts/") || q.includes("/live/")) &&
@@ -144,23 +157,30 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
       return;
     }
 
-    setSection("search");
+    const seq = ++reqSeqRef.current;
+    updateSection("search");
     setLoadingList(true);
     setErrMsg(null);
     try {
       const list = await invoke<YtVideoCard[]>("yt_search", { query: q });
-      setVideos(list);
+      if (reqSeqRef.current !== seq) return;
+      updateVideos(list);
       if (list.length === 0) {
         flashMsg("Kh\u00F4ng t\u00ECm th\u1EA5y video ph\u00F9 h\u1EE3p");
       }
     } catch (e) {
+      if (reqSeqRef.current !== seq) return;
       setErrMsg(String(e));
     } finally {
-      setLoadingList(false);
+      if (reqSeqRef.current === seq) setLoadingList(false);
     }
   };
 
   const handlePlayCardUrl = async (url: string, cardId: string) => {
+    if (engine && !engine.installed) {
+      setErrMsg("H\u00E3y b\u1EA5m 'T\u1EA3i yt-dlp.exe' \u1EDF g\u00F3c tr\u00EAn \u0111\u1EC3 ph\u00E1t video YouTube.");
+      return;
+    }
     setResolvingId(cardId);
     setErrMsg(null);
     try {
@@ -193,7 +213,9 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <Youtube size={19} color="#FF3B30" />
             <span style={{ fontWeight: 700, fontSize: 14.5 }}>{"YouTube Pro (Kh\u00F4ng qu\u1EA3ng c\u00E1o)"}</span>
-            {engine?.installed ? (
+            {!engine ? (
+              <span className="badge">{"\u0110ang ki\u1EC3m tra..."}</span>
+            ) : engine.installed ? (
               <span className="badge-success mono">{`yt-dlp ${engine.version || "OK"}`}</span>
             ) : (
               <span className="badge-danger">{"Ch\u01B0a c\u00E0i yt-dlp"}</span>
@@ -209,7 +231,6 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            {/* Quality Preference */}
             <select
               className="glass-select"
               style={{ height: 30, fontSize: 11.5 }}
@@ -244,7 +265,6 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
               <span>{state.ytIncognitoDownload ? "T\u1EA3i \u1EA9n danh: B\u1EACT" : "T\u1EA3i \u1EA9n danh: T\u1EAET"}</span>
             </button>
 
-            {/* Google Account Login / Capture / Logout */}
             {engine?.loggedIn ? (
               <button
                 className="pill-btn danger"
@@ -278,25 +298,38 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
                   <span>{"\u0110\u0103ng nh\u1EADp Google"}</span>
                 </button>
                 {loginWindowOpened && (
-                  <button
-                    className="pill-btn active"
-                    style={{ height: 30, fontSize: 11.5, background: "#10B981", borderColor: "transparent" }}
-                    onClick={async () => {
-                      try {
-                        const count = await invoke<number>("yt_capture_login_cookies");
+                  <>
+                    <button
+                      className="pill-btn active"
+                      style={{ height: 30, fontSize: 11.5, background: "#10B981", borderColor: "transparent" }}
+                      onClick={async () => {
+                        try {
+                          const count = await invoke<number>("yt_capture_login_cookies");
+                          setLoginWindowOpened(false);
+                          await refreshEngine();
+                          flashMsg(`\u0110\u00E3 l\u01B0u phi\u00EAn Google (${count} cookies)!`);
+                          updateSection("home");
+                          loadFeed("home");
+                        } catch (e) {
+                          setErrMsg(String(e));
+                        }
+                      }}
+                    >
+                      <CheckCircle2 size={12} />
+                      <span>{"L\u01B0u phi\u00EAn Google"}</span>
+                    </button>
+                    <button
+                      className="icon-btn danger"
+                      style={{ width: 28, height: 28 }}
+                      title="\u0110\u00F3ng c\u1EEDa s\u1ED5 \u0111\u0103ng nh\u1EADp"
+                      onClick={async () => {
+                        await invoke("yt_close_login_window").catch(() => {});
                         setLoginWindowOpened(false);
-                        await refreshEngine();
-                        flashMsg(`\u0110\u00E3 l\u01B0u phi\u00EAn Google (${count} cookies)!`);
-                        setSection("home");
-                        loadFeed("home");
-                      } catch (e) {
-                        setErrMsg(String(e));
-                      }
-                    }}
-                  >
-                    <CheckCircle2 size={12} />
-                    <span>{"L\u01B0u phi\u00EAn Google"}</span>
-                  </button>
+                      }}
+                    >
+                      <X size={13} />
+                    </button>
+                  </>
                 )}
                 <button
                   className="pill-btn"
@@ -324,7 +357,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
             <button
               className="pill-btn"
               style={{ height: 30, fontSize: 11.5 }}
-              disabled={engine?.updating}
+              disabled={!engine || engine.updating}
               onClick={async () => {
                 try {
                   await invoke("yt_install_or_update_engine", { mirrorIndex: mirrorIdx });
@@ -340,14 +373,13 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           </div>
         </div>
 
-        {/* Engine install/update progress or onboarding banner */}
         {engine && (!engine.installed || engine.updating) && (
           <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 6, borderTop: "1px solid var(--card-border)" }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 12 }}>
               <span style={{ color: "var(--text-secondary)" }}>
                 {engine.updating
                   ? engine.message
-                  : "C\u1EA7n t\u1EA3i b\u1ED9 gi\u1EA3i m\u00E3 yt-dlp.exe (~15MB) v\u00E0o AppData 1 l\u1EA7n \u0111\u1EC3 xem & t\u1EA3i YouTube 4K kh\u00F4ng qu\u1EA3ng c\u00E1o."}
+                  : "C\u1EA7n t\u1EA3i b\u1ED9 gi\u1EA3i m\u00E3 yt-dlp.exe (~15MB) v\u00E0o AppData 1 l\u1EA7n \u0111\u1EC3 ph\u00E1t & t\u1EA3i YouTube 4K kh\u00F4ng qu\u1EA3ng c\u00E1o."}
               </span>
               <div style={{ display: "flex", gap: 5 }}>
                 {["GitHub", "CDN 1", "CDN 2"].map((lbl, idx) => (
@@ -378,7 +410,10 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
               className="glass-input"
               style={{ height: 36, paddingLeft: 32 }}
               value={queryInput}
-              onChange={(e) => setQueryInput(e.target.value)}
+              onChange={(e) => {
+                cachedQuery = e.target.value;
+                setQueryInput(e.target.value);
+              }}
               placeholder={"T\u00ECm video YouTube ho\u1EB7c d\u00E1n link Video / Shorts / Playlist / Live..."}
               onKeyDown={(e) => {
                 if (e.key === "Enter") handleSearchOrOpenUrl();
@@ -403,7 +438,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           <button
             className={`segmented-item ${section === "home" ? "active" : ""}`}
             onClick={() => {
-              setSection("home");
+              updateSection("home");
               loadFeed("home");
             }}
           >
@@ -413,7 +448,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           <button
             className={`segmented-item ${section === "subs" ? "active" : ""}`}
             onClick={() => {
-              setSection("subs");
+              updateSection("subs");
               loadFeed("subs");
             }}
           >
@@ -423,7 +458,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           <button
             className={`segmented-item ${section === "watchlater" ? "active" : ""}`}
             onClick={() => {
-              setSection("watchlater");
+              updateSection("watchlater");
               loadFeed("watchlater");
             }}
           >
@@ -433,7 +468,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           <button
             className={`segmented-item ${section === "history" ? "active" : ""}`}
             onClick={() => {
-              setSection("history");
+              updateSection("history");
               if (engine?.loggedIn) loadFeed("history");
             }}
           >
@@ -443,7 +478,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           <button
             className={`segmented-item ${section === "downloads" ? "active" : ""}`}
             onClick={() => {
-              setSection("downloads");
+              updateSection("downloads");
               onRefreshYtDownloads();
             }}
           >
@@ -453,7 +488,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
         </div>
 
         {statusMsg && <span className="badge-success">{statusMsg}</span>}
-        {errMsg && <span className="badge-danger" style={{ maxWidth: 480, whiteSpace: "normal" }}>{errMsg}</span>}
+        {errMsg && <span className="badge-danger" style={{ maxWidth: 500, whiteSpace: "normal" }}>{errMsg}</span>}
       </div>
 
       {/* Downloads Section */}
@@ -526,7 +561,6 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           )}
         </div>
       ) : (
-        /* Video Grid Section */
         <div>
           {section === "history" && !engine?.loggedIn && state.ytHistory.length > 0 && (
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
@@ -551,9 +585,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
             </div>
           ) : displayList.length === 0 ? (
             <div className="media-card" style={{ justifyContent: "center", padding: 36, color: "var(--text-secondary)", cursor: "default" }}>
-              {engine?.installed
-                ? "Kh\u00F4ng c\u00F3 video n\u00E0o \u1EDF m\u1EE5c n\u00E0y. H\u00E3y t\u00ECm ki\u1EBFm ho\u1EB7c d\u00E1n link YouTube \u1EDF thanh tr\u00EAn."
-                : "B\u1EA5m 'T\u1EA3i yt-dlp.exe' \u1EDF tr\u00EAn \u0111\u1EC3 k\u00EDch ho\u1EA1t tab YouTube."}
+              {"Kh\u00F4ng c\u00F3 video n\u00E0o \u1EDF m\u1EE5c n\u00E0y. H\u00E3y t\u00ECm ki\u1EBFm ho\u1EB7c d\u00E1n link YouTube \u1EDF thanh tr\u00EAn."}
             </div>
           ) : (
             <div className="video-grid">
@@ -628,7 +660,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
                             onClick={async () => {
                               try {
                                 await onStartYtDownload(v.url, v.title, "video_1080");
-                                setSection("downloads");
+                                updateSection("downloads");
                                 flashMsg("\u0110\u00E3 th\u00EAm v\u00E0o h\u00E0ng \u0111\u1EE3i t\u1EA3i YouTube");
                               } catch (e) {
                                 setErrMsg(String(e));

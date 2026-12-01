@@ -4,7 +4,7 @@ use crate::youtube::auth::{is_logged_in, yt_cookies_path};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -74,7 +74,7 @@ pub struct YtDownloadTask {
     pub url: String,
     pub title: String,
     pub mode: String,
-    pub status: String, // downloading | completed | failed | cancelled
+    pub status: String,
     pub percent: f64,
     pub speed_text: String,
     pub message: String,
@@ -88,6 +88,7 @@ struct EngineProgressInner {
     percent: i32,
     message: String,
     cached_version: String,
+    cached_ffmpeg: Option<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -112,6 +113,7 @@ pub fn yt_dlp_bin_path() -> PathBuf {
 
 fn new_hidden_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
+    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -174,6 +176,140 @@ pub fn extract_yt_video_id(input: &str) -> Option<String> {
         return Some(s.to_string());
     }
     None
+}
+
+// --- Native Fast InnerTube Search (Khong can goi yt-dlp.exe cho tim kiem tu khoa) ---
+fn extract_text_field(val: &Value) -> String {
+    if let Some(s) = val.get("simpleText").and_then(|v| v.as_str()) {
+        return s.trim().to_string();
+    }
+    if let Some(runs) = val.get("runs").and_then(|v| v.as_array()) {
+        let joined: String = runs
+            .iter()
+            .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+            .collect();
+        return joined.trim().to_string();
+    }
+    String::new()
+}
+
+fn parse_view_count_text(s: &str) -> u64 {
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().unwrap_or(0)
+}
+
+fn parse_duration_text_to_sec(s: &str) -> f64 {
+    let parts: Vec<u64> = s
+        .trim()
+        .split(':')
+        .filter_map(|p| p.parse::<u64>().ok())
+        .collect();
+    match parts.as_slice() {
+        [m, s] => (*m * 60 + *s) as f64,
+        [h, m, s] => (*h * 3600 + *m * 60 + *s) as f64,
+        _ => 0.0,
+    }
+}
+
+fn collect_innertube_videos(val: &Value, out: &mut Vec<YtVideoCard>, seen: &mut HashSet<String>) {
+    if out.len() >= 24 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer").and_then(|v| v.as_object()) {
+                let id = vr.get("videoId").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if id.len() == 11 && seen.insert(id.to_string()) {
+                    let title = vr.get("title").map(extract_text_field).unwrap_or_default();
+                    if !title.is_empty() {
+                        let channel = vr
+                            .get("ownerText")
+                            .or_else(|| vr.get("longBylineText"))
+                            .or_else(|| vr.get("shortBylineText"))
+                            .map(extract_text_field)
+                            .unwrap_or_default();
+                        let duration_text = vr
+                            .get("lengthText")
+                            .map(extract_text_field)
+                            .unwrap_or_default();
+                        let duration_sec = parse_duration_text_to_sec(&duration_text);
+                        let view_text = vr
+                            .get("viewCountText")
+                            .map(extract_text_field)
+                            .unwrap_or_default();
+                        let view_count = parse_view_count_text(&view_text);
+                        let thumbnail = vr
+                            .get("thumbnail")
+                            .and_then(|t| t.get("thumbnails"))
+                            .and_then(|a| a.as_array())
+                            .and_then(|arr| arr.last())
+                            .and_then(|t| t.get("url"))
+                            .and_then(|u| u.as_str())
+                            .filter(|u| u.starts_with("http"))
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+
+                        out.push(YtVideoCard {
+                            id: id.to_string(),
+                            title,
+                            channel,
+                            url: format!("https://www.youtube.com/watch?v={id}"),
+                            thumbnail,
+                            duration_text,
+                            duration_sec,
+                            view_count,
+                        });
+                    }
+                }
+                return;
+            }
+            for v in map.values() {
+                collect_innertube_videos(v, out, seen);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_innertube_videos(v, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn innertube_search(query: &str) -> Result<Vec<YtVideoCard>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let payload = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250101.00.00",
+                "hl": "vi",
+                "gl": "VN"
+            }
+        },
+        "query": query
+    });
+
+    let resp = client
+        .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        return Err(format!("InnerTube HTTP {}", resp.status()));
+    }
+    let root: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    collect_innertube_videos(&root, &mut out, &mut seen);
+    Ok(out)
 }
 
 async fn fetch_sponsor_segments(video_id: &str) -> Vec<SponsorSegment> {
@@ -313,13 +449,13 @@ fn run_yt_dlp_json(args: &[&str], use_cookies: bool) -> Result<String, String> {
     let bin = yt_dlp_bin_path();
     if !bin.exists() {
         return Err(
-            "Ch\u{01B0}a c\u{00E0}i b\u{1ED9} gi\u{1EA3}i m\u{00E3} yt-dlp. H\u{00E3}y b\u{1EA5}m n\u{00FA}t 'T\u{1EA3}i / C\u{1EAD}p nh\u{1EAD}t yt-dlp' \u{1EDF} g\u{00F3}c tr\u{00EA}n.".to_string(),
+            "Ch\u{01B0}a c\u{00E0}i b\u{1ED9} gi\u{1EA3}i m\u{00E3} yt-dlp. H\u{00E3}y b\u{1EA5}m n\u{00FA}t 'T\u{1EA3}i yt-dlp.exe' \u{1EDF} g\u{00F3}c tr\u{00EA}n.".to_string(),
         );
     }
 
     let cookies = yt_cookies_path();
     let mut cmd = new_hidden_command(&bin);
-    cmd.args(["--no-warnings", "--encoding", "utf-8"]);
+    cmd.args(["--no-warnings", "--force-ipv4", "--socket-timeout", "15"]);
     if use_cookies && cookies.exists() {
         cmd.arg("--cookies").arg(&cookies);
     }
@@ -382,7 +518,6 @@ fn parse_resolved_video(json_text: &str, sponsor_segments: Vec<SponsorSegment>) 
     let mut best_audio_url: Option<String> = None;
     let mut best_audio_score: f64 = -1.0;
 
-    // (height -> (score, YtQualityOption))
     let mut video_only_map: BTreeMap<u32, (f64, YtQualityOption)> = BTreeMap::new();
     let mut muxed_map: BTreeMap<u32, (f64, YtQualityOption)> = BTreeMap::new();
 
@@ -586,21 +721,49 @@ impl YouTubeManager {
     pub fn get_engine_status(&self) -> YtEngineStatus {
         let bin = yt_dlp_bin_path();
         let installed = bin.exists();
-        let mut eng = self.engine.lock().unwrap();
-        if installed && eng.cached_version.is_empty() && !eng.updating {
-            eng.cached_version = read_yt_dlp_version();
-        }
-        if !installed {
-            eng.cached_version.clear();
-        }
+        let (need_ver, need_ff, updating, percent, message, cached_ver, cached_ff) = {
+            let eng = self.engine.lock().unwrap();
+            (
+                installed && eng.cached_version.is_empty() && !eng.updating,
+                eng.cached_ffmpeg.is_none(),
+                eng.updating,
+                eng.percent,
+                eng.message.clone(),
+                eng.cached_version.clone(),
+                eng.cached_ffmpeg.unwrap_or(false),
+            )
+        };
+
+        let version = if !installed {
+            String::new()
+        } else if need_ver {
+            let v = read_yt_dlp_version();
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.cached_version = v.clone();
+            }
+            v
+        } else {
+            cached_ver
+        };
+
+        let has_ffmpeg = if need_ff {
+            let ff = check_ffmpeg_available();
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.cached_ffmpeg = Some(ff);
+            }
+            ff
+        } else {
+            cached_ff
+        };
+
         YtEngineStatus {
             installed,
-            version: eng.cached_version.clone(),
-            updating: eng.updating,
-            percent: eng.percent,
-            message: eng.message.clone(),
+            version,
+            updating,
+            percent,
+            message,
             logged_in: is_logged_in(),
-            has_ffmpeg: check_ffmpeg_available(),
+            has_ffmpeg,
         }
     }
 
@@ -701,20 +864,41 @@ impl YouTubeManager {
         if q.is_empty() {
             return Ok(Vec::new());
         }
+        let is_url = q.starts_with("http://") || q.starts_with("https://");
+
+        // Uu tien InnerTube API truc tiep (< 0.5s) cho tim kiem tu khoa
+        if !is_url {
+            if let Ok(items) = innertube_search(&q).await {
+                if !items.is_empty() {
+                    return Ok(items);
+                }
+            }
+        }
+
         let use_cookies = is_logged_in();
         tauri::async_runtime::spawn_blocking(move || {
-            let target = if q.starts_with("http://") || q.starts_with("https://") {
-                q
-            } else {
-                format!("ytsearch20:{q}")
-            };
+            let target = if is_url { q } else { format!("ytsearch16:{q}") };
             let json = run_yt_dlp_json(
-                &["--flat-playlist", "--playlist-end", "30", "--dump-single-json", "--ignore-errors", &target],
+                &[
+                    "--flat-playlist",
+                    "--playlist-end",
+                    "25",
+                    "--dump-single-json",
+                    "--ignore-errors",
+                    &target,
+                ],
                 use_cookies,
             )
             .or_else(|_| {
                 run_yt_dlp_json(
-                    &["--flat-playlist", "--playlist-end", "30", "--dump-single-json", "--ignore-errors", &target],
+                    &[
+                        "--flat-playlist",
+                        "--playlist-end",
+                        "25",
+                        "--dump-single-json",
+                        "--ignore-errors",
+                        &target,
+                    ],
                     false,
                 )
             })?;
@@ -732,26 +916,35 @@ impl YouTubeManager {
             );
         }
 
+        // Che do khach cho muc Kham pha -> dung InnerTube sieu nhanh (< 0.5s)
+        if feed_kind == "home" && !logged {
+            if let Ok(items) = innertube_search("4K HDR cinema music highlights").await {
+                if !items.is_empty() {
+                    return Ok(items);
+                }
+            }
+        }
+
         tauri::async_runtime::spawn_blocking(move || {
             let target = match feed_kind.as_str() {
                 "home" => {
                     if logged {
                         ":ytrecommended".to_string()
                     } else {
-                        "ytsearch18:4K HDR cinema music highlights".to_string()
+                        "ytsearch16:4K HDR cinema music highlights".to_string()
                     }
                 }
                 "subs" => "https://www.youtube.com/feed/subscriptions".to_string(),
                 "history" => "https://www.youtube.com/feed/history".to_string(),
                 "watchlater" => "https://www.youtube.com/playlist?list=WL".to_string(),
-                _ => "ytsearch18:4K HDR cinema".to_string(),
+                _ => "ytsearch16:4K HDR cinema".to_string(),
             };
 
             let json = run_yt_dlp_json(
                 &[
                     "--flat-playlist",
                     "--playlist-end",
-                    "30",
+                    "25",
                     "--dump-single-json",
                     "--ignore-errors",
                     &target,
@@ -760,7 +953,6 @@ impl YouTubeManager {
             )?;
             let items = parse_flat_entries(&json);
             if items.is_empty() && feed_kind == "home" && logged {
-                // Fallback neu :ytrecommended tra rong
                 let fb = run_yt_dlp_json(
                     &[
                         "--flat-playlist",
@@ -914,8 +1106,9 @@ impl YouTubeManager {
                 "--no-playlist",
                 "--newline",
                 "--no-warnings",
-                "--encoding",
-                "utf-8",
+                "--force-ipv4",
+                "--socket-timeout",
+                "20",
                 "-f",
                 fmt_spec,
                 "-o",

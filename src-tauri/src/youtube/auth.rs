@@ -36,12 +36,15 @@ pub fn open_login_window(app: &AppHandle) -> Result<(), String> {
         .title("YouTube / Google Login - Video Player Pro")
         .inner_size(980.0, 720.0)
         .center()
-        .user_agent(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        )
         .build()
         .map_err(|e| format!("Kh\u{00F4}ng m\u{1EDF} \u{0111}\u{01B0}\u{1EE3}c c\u{1EED}a s\u{1ED5} \u{0111}\u{0103}ng nh\u{1EAD}p: {e}"))?;
     Ok(())
+}
+
+pub fn close_login_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("yt_login") {
+        let _ = win.destroy();
+    }
 }
 
 pub fn capture_login_cookies(app: &AppHandle) -> Result<usize, String> {
@@ -85,7 +88,7 @@ pub fn capture_login_cookies(app: &AppHandle) -> Result<usize, String> {
 
     if !has_auth {
         return Err(
-            "Ch\u{01B0}a ph\u{00E1}t hi\u{1EC7}n phi\u{00EA}n \u{0111}\u{0103}ng nh\u{1EAD}p Google. H\u{00E3}y b\u{1EA5}m '\u{0110}\u{0103}ng nh\u{1EAD}p' \u{1EDF} g\u{00F3}c tr\u{00EA}n ph\u{1EA3}i YouTube trong c\u{1EED}a s\u{1ED5} v\u{1EEB}a m\u{1EDF}, \u{0111}\u{0103}ng nh\u{1EAD}p xong r\u{1ED3}i b\u{1EA5}m 'L\u{01B0}u phi\u{00EA}n'.".to_string(),
+            "Ch\u{01B0}a ph\u{00E1}t hi\u{1EC7}n phi\u{00EA}n \u{0111}\u{0103}ng nh\u{1EAD}p Google. H\u{00E3}y \u{0111}\u{0103}ng nh\u{1EAD}p YouTube trong c\u{1EED}a s\u{1ED5} v\u{1EEB}a m\u{1EDF} r\u{1ED3}i b\u{1EA5}m 'L\u{01B0}u phi\u{00EA}n Google'.".to_string(),
         );
     }
 
@@ -99,7 +102,7 @@ pub fn capture_login_cookies(app: &AppHandle) -> Result<usize, String> {
     }
 
     std::fs::write(yt_cookies_path(), out).map_err(|e| e.to_string())?;
-    let _ = win.close();
+    let _ = win.destroy();
     Ok(dedup.len())
 }
 
@@ -129,7 +132,7 @@ pub fn logout(app: &AppHandle) -> Result<(), String> {
     }
     if let Some(win) = app.get_webview_window("yt_login") {
         let _ = win.clear_all_browsing_data();
-        let _ = win.close();
+        let _ = win.destroy();
     }
     Ok(())
 }
