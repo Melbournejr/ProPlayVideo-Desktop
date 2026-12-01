@@ -1002,7 +1002,11 @@ impl YouTubeManager {
                 // Luot 2: Cookie voi cau hinh mac dinh cua yt-dlp
                 match run_yt_dlp_json(&["-J", "--no-playlist", &clean_for_dlp], true) {
                     Ok(out) => return Ok(out),
-                    Err(e) => last_err = e,
+                    Err(e) => {
+                        if last_err.is_empty() {
+                            last_err = e;
+                        }
+                    }
                 }
             }
             // Luot 3: Khong cookie bang client android_vr/tv_simply (vuot kiem tra bot khong can JS runtime)

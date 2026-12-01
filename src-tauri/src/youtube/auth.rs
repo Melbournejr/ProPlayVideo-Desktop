@@ -158,7 +158,8 @@ pub fn capture_login_cookies_from_window(
 
     if !has_auth {
         return Err(
-            "Ch\u{01B0}a ph\u{00E1}t hi\u{1EC7}n phi\u{00EA}n \u{0111}\u{0103}ng nh\u{1EAD}p Google. H\u{00E3}y \u{0111}\u{0103}ng nh\u{1EAD}p YouTube trong c\u{1EED}a s\u{1ED5} v\u{1EEB}a m\u{1EDF} r\u{1ED3}i b\u{1EA5}m 'L\u{01B0}u phi\u00EA}n Google'.",
+            "Ch\u{01B0}a ph\u{00E1}t hi\u{1EC7}n phi\u{00EA}n \u{0111}\u{0103}ng nh\u{1EAD}p Google. H\u{00E3}y \u{0111}\u{0103}ng nh\u{1EAD}p YouTube trong c\u{1EED}a s\u{1ED5} v\u{1EEB}a m\u{1EDF} r\u{1ED3}i b\u{1EA5}m 'L\u{01B0}u phi\u{00EA}n Google'."
+                .to_string(),
         );
     }
 
