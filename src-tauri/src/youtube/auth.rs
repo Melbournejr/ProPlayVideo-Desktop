@@ -1,7 +1,7 @@
 use crate::library::scanner::app_data_dir;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 pub fn youtube_data_dir() -> PathBuf {
     let dir = app_data_dir().join("youtube");
@@ -22,6 +22,49 @@ pub fn is_logged_in() -> bool {
             || text.contains("\tSID\t");
     }
     false
+}
+
+/// Tu dong sua lai dinh dang domain Netscape cho tep yt_cookies.txt da luu truoc do
+pub fn repair_saved_cookies_if_needed() {
+    let p = yt_cookies_path();
+    let Ok(text) = std::fs::read_to_string(&p) else {
+        return;
+    };
+    let mut changed = false;
+    let mut fixed_lines: Vec<String> = Vec::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            fixed_lines.push(line.to_string());
+            continue;
+        }
+        let mut parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 7 {
+            let dom = parts[0].trim();
+            if dom == "youtube.com" || dom == "google.com" || dom == "googleusercontent.com" {
+                let new_dom = format!(".{dom}");
+                parts[1] = "TRUE";
+                let rebuilt = format!("{}\t{}", new_dom, parts[1..].join("\t"));
+                fixed_lines.push(rebuilt);
+                changed = true;
+                continue;
+            }
+            if dom.starts_with('.') && parts[1] != "TRUE" {
+                parts[1] = "TRUE";
+                fixed_lines.push(parts.join("\t"));
+                changed = true;
+                continue;
+            }
+        }
+        fixed_lines.push(line.to_string());
+    }
+
+    if changed {
+        let mut out = fixed_lines.join("\n");
+        out.push('\n');
+        let _ = std::fs::write(&p, out);
+    }
 }
 
 pub fn open_login_window(app: &AppHandle) -> Result<(), String> {
@@ -47,26 +90,50 @@ pub fn close_login_window(app: &AppHandle) {
     }
 }
 
-pub fn capture_login_cookies(app: &AppHandle) -> Result<usize, String> {
-    let win = app.get_webview_window("yt_login").ok_or_else(|| {
-        "C\u{1EED}a s\u{1ED5} \u{0111}\u{0103}ng nh\u{1EAD}p Google ch\u{01B0}a \u{0111}\u{01B0}\u{1EE3}c m\u{1EDF}. H\u{00E3}y b\u{1EA5}m '\u{0110}\u{0103}ng nh\u{1EAD}p Google' tr\u{01B0}\u{1EDB}c.".to_string()
-    })?;
-
+pub fn capture_login_cookies_from_window(
+    win: &WebviewWindow,
+    close_after: bool,
+) -> Result<usize, String> {
     let target_urls = [
         "https://www.youtube.com/",
+        "https://m.youtube.com/",
         "https://music.youtube.com/",
         "https://accounts.google.com/",
         "https://www.google.com/",
     ];
 
-    let mut dedup: HashMap<(String, String), (String, String, bool, String)> = HashMap::new();
+    let mut dedup: HashMap<(String, String), (String, String, String, bool, String)> =
+        HashMap::new();
+
     for raw_url in target_urls {
         let Ok(parsed) = Url::parse(raw_url) else {
             continue;
         };
         if let Ok(cookies) = win.cookies_for_url(parsed) {
             for c in cookies {
-                let domain = c.domain().unwrap_or(".youtube.com").to_string();
+                let raw_dom = c
+                    .domain()
+                    .unwrap_or("youtube.com")
+                    .trim()
+                    .trim_start_matches('.');
+                if raw_dom.is_empty() {
+                    continue;
+                }
+                let (domain, include_sub) = if raw_dom == "youtube.com"
+                    || raw_dom == "google.com"
+                    || raw_dom == "googleusercontent.com"
+                {
+                    (format!(".{raw_dom}"), "TRUE".to_string())
+                } else if raw_dom.starts_with("www.")
+                    || raw_dom.starts_with("accounts.")
+                    || raw_dom.starts_with("music.")
+                    || raw_dom.starts_with("studio.")
+                {
+                    (raw_dom.to_string(), "FALSE".to_string())
+                } else {
+                    (format!(".{raw_dom}"), "TRUE".to_string())
+                };
+
                 let path = c.path().unwrap_or("/").to_string();
                 let secure = c.secure().unwrap_or(true);
                 let name = c.name().to_string();
@@ -74,7 +141,10 @@ pub fn capture_login_cookies(app: &AppHandle) -> Result<usize, String> {
                 if name.is_empty() || value.is_empty() {
                     continue;
                 }
-                dedup.insert((domain.clone(), name), (domain, path, secure, value));
+                dedup.insert(
+                    (domain.clone(), name),
+                    (domain, include_sub, path, secure, value),
+                );
             }
         }
     }
@@ -88,13 +158,12 @@ pub fn capture_login_cookies(app: &AppHandle) -> Result<usize, String> {
 
     if !has_auth {
         return Err(
-            "Ch\u{01B0}a ph\u{00E1}t hi\u{1EC7}n phi\u{00EA}n \u{0111}\u{0103}ng nh\u{1EAD}p Google. H\u{00E3}y \u{0111}\u{0103}ng nh\u{1EAD}p YouTube trong c\u{1EED}a s\u{1ED5} v\u{1EEB}a m\u{1EDF} r\u{1ED3}i b\u{1EA5}m 'L\u{01B0}u phi\u{00EA}n Google'.".to_string(),
+            "Ch\u{01B0}a ph\u{00E1}t hi\u{1EC7}n phi\u{00EA}n \u{0111}\u{0103}ng nh\u{1EAD}p Google. H\u{00E3}y \u{0111}\u{0103}ng nh\u{1EAD}p YouTube trong c\u{1EED}a s\u{1ED5} v\u{1EEB}a m\u{1EDF} r\u{1ED3}i b\u{1EA5}m 'L\u{01B0}u phi\u00EA}n Google'.",
         );
     }
 
     let mut out = String::from("# Netscape HTTP Cookie File\n");
-    for ((_, name), (domain, path, secure, value)) in &dedup {
-        let include_sub = if domain.starts_with('.') { "TRUE" } else { "FALSE" };
+    for ((_, name), (domain, include_sub, path, secure, value)) in &dedup {
         let sec_str = if *secure { "TRUE" } else { "FALSE" };
         out.push_str(&format!(
             "{domain}\t{include_sub}\t{path}\t{sec_str}\t2147483647\t{name}\t{value}\n"
@@ -102,8 +171,17 @@ pub fn capture_login_cookies(app: &AppHandle) -> Result<usize, String> {
     }
 
     std::fs::write(yt_cookies_path(), out).map_err(|e| e.to_string())?;
-    let _ = win.destroy();
+    if close_after {
+        let _ = win.destroy();
+    }
     Ok(dedup.len())
+}
+
+pub fn capture_login_cookies(app: &AppHandle) -> Result<usize, String> {
+    let win = app.get_webview_window("yt_login").ok_or_else(|| {
+        "C\u{1EED}a s\u{1ED5} \u{0111}\u{0103}ng nh\u{1EAD}p Google ch\u{01B0}a \u{0111}\u{01B0}\u{1EE3}c m\u{1EDF}. H\u{00E3}y b\u{1EA5}m '\u{0110}\u{0103}ng nh\u{1EAD}p Google' tr\u{01B0}\u{1EDB}c.".to_string()
+    })?;
+    capture_login_cookies_from_window(&win, true)
 }
 
 pub fn import_cookies_file() -> Result<Option<usize>, String> {
@@ -122,6 +200,7 @@ pub fn import_cookies_file() -> Result<Option<usize>, String> {
         .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
         .count();
     std::fs::write(yt_cookies_path(), text).map_err(|e| e.to_string())?;
+    repair_saved_cookies_if_needed();
     Ok(Some(count))
 }
 

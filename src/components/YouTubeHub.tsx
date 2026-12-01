@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   CheckCircle2,
   Clock,
@@ -105,6 +106,13 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
 
   useEffect(() => {
     refreshEngine();
+    let unlisten: (() => void) | null = null;
+    listen("yt-login-updated", () => {
+      setLoginWindowOpened(false);
+      refreshEngine();
+      flashMsg("\u0110\u00E3 t\u1EF1 \u0111\u1ED9ng l\u01B0u phi\u00EAn \u0111\u0103ng nh\u1EADp Google!");
+    }).then((fn) => { unlisten = fn; }).catch(() => {});
+    return () => { if (unlisten) unlisten(); };
   }, [refreshEngine]);
 
   useEffect(() => {

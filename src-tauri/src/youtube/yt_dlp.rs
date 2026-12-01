@@ -1,6 +1,6 @@
 use crate::library::scanner::{app_data_dir, YtVideoCard};
 use crate::stream::downloader::download_dir;
-use crate::youtube::auth::{is_logged_in, yt_cookies_path};
+use crate::youtube::auth::{is_logged_in, repair_saved_cookies_if_needed, yt_cookies_path};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -453,6 +453,7 @@ fn run_yt_dlp_json(args: &[&str], use_cookies: bool) -> Result<String, String> {
         );
     }
 
+    if use_cookies { repair_saved_cookies_if_needed(); }
     let cookies = yt_cookies_path();
     let mut cmd = new_hidden_command(&bin);
     cmd.args(["--no-warnings", "--force-ipv4", "--socket-timeout", "15"]);
@@ -982,13 +983,42 @@ impl YouTubeManager {
 
         let clean_for_dlp = clean.clone();
         let dlp_fut = tauri::async_runtime::spawn_blocking(move || {
-            run_yt_dlp_json(&["-J", "--no-playlist", &clean_for_dlp], use_cookies).or_else(|e| {
-                if use_cookies {
-                    run_yt_dlp_json(&["-J", "--no-playlist", &clean_for_dlp], false)
-                } else {
-                    Err(e)
+            let mut last_err = String::new();
+            if use_cookies {
+                // Luot 1: Cookie + client tv/web_safari/mweb (uu tien ho tro cookie on dinh)
+                match run_yt_dlp_json(
+                    &[
+                        "-J",
+                        "--no-playlist",
+                        "--extractor-args",
+                        "youtube:player_client=tv,web_safari,mweb,web",
+                        &clean_for_dlp,
+                    ],
+                    true,
+                ) {
+                    Ok(out) => return Ok(out),
+                    Err(e) => last_err = e,
                 }
-            })
+                // Luot 2: Cookie voi cau hinh mac dinh cua yt-dlp
+                match run_yt_dlp_json(&["-J", "--no-playlist", &clean_for_dlp], true) {
+                    Ok(out) => return Ok(out),
+                    Err(e) => last_err = e,
+                }
+            }
+            // Luot 3: Khong cookie bang client android_vr/tv_simply (vuot kiem tra bot khong can JS runtime)
+            match run_yt_dlp_json(
+                &[
+                    "-J",
+                    "--no-playlist",
+                    "--extractor-args",
+                    "youtube:player_client=android_vr,tv_simply,web_embedded",
+                    &clean_for_dlp,
+                ],
+                false,
+            ) {
+                Ok(out) => Ok(out),
+                Err(e) => Err(if !last_err.is_empty() { last_err } else { e }),
+            }
         });
         let sb_fut = fetch_sponsor_segments(&vid_id);
 
@@ -1116,7 +1146,9 @@ impl YouTubeManager {
                 "--print",
                 "after_move:FINAL_PATH:%(filepath)s",
             ]);
+            cmd.args(["--extractor-args", if incognito { "youtube:player_client=android_vr,tv_simply,web_embedded" } else { "youtube:player_client=tv,web_safari,mweb,web" }]);
             if !incognito {
+                repair_saved_cookies_if_needed();
                 let cookies = yt_cookies_path();
                 if cookies.exists() {
                     cmd.arg("--cookies").arg(&cookies);

@@ -960,6 +960,13 @@ pub fn run() {
                     app_h.state::<LanServerManager>().stop();
                     yt_auth::close_login_window(app_h);
                     app_h.exit(0);
+                } else if window.label() == "yt_login" {
+                    let app_h = window.app_handle();
+                    if let Some(wv) = app_h.get_webview_window("yt_login") {
+                        if yt_auth::capture_login_cookies_from_window(&wv, false).is_ok() {
+                            let _ = app_h.emit("yt-login-updated", ());
+                        }
+                    }
                 }
             }
             tauri::WindowEvent::Resized(_) => {
