@@ -196,6 +196,7 @@ export const App: React.FC = () => {
     storageKey?: string;
     externalAudioUrl?: string | null;
     externalSubUrl?: string | null;
+    userAgent?: string | null;
     ytSession?: YtResolvedVideo | null;
     ytQuality?: number;
   } | null>(null);
@@ -507,6 +508,7 @@ export const App: React.FC = () => {
         storageKey: resolved.webpageUrl,
         externalAudioUrl: chosen.audioUrl,
         externalSubUrl: autoSub,
+        userAgent: chosen.userAgent || null,
         ytSession: resolved,
         ytQuality: chosen.height,
         playlist: [],
@@ -835,6 +837,7 @@ export const App: React.FC = () => {
           storageKey={playerSession.storageKey}
           externalAudioUrl={playerSession.externalAudioUrl}
           externalSubUrl={playerSession.externalSubUrl}
+          userAgent={playerSession.userAgent}
           ytSession={playerSession.ytSession}
           ytQuality={playerSession.ytQuality}
           ytSponsorBlock={state.ytSponsorBlock}
@@ -864,6 +867,7 @@ export const App: React.FC = () => {
           onYtSwitchQuality={(h, curSec) => { if (playerSession.ytSession) openYouTubeResolved(playerSession.ytSession, h, curSec); }}
           onYtToggleSponsorBlock={(en) => persistState({ ...stateRef.current, ytSponsorBlock: en })}
           onYtDownload={(u, t, m) => { startYtDownload(u, t, m).catch(() => {}); }}
+          onRetryYouTube={() => { if (playerSession.ytSession) { const u = playerSession.ytSession.webpageUrl; invoke<YtResolvedVideo>("yt_resolve_video", { url: u, forceRefresh: true }).then((r) => openYouTubeResolved(r, playerSession.ytQuality)).catch((e) => showToast(String(e))); } }}
           onBack={() => setPlayerSession(null)}
         />
       </div>

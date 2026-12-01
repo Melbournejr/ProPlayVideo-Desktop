@@ -49,6 +49,7 @@ interface PlayerViewProps {
   storageKey?: string;
   externalAudioUrl?: string | null;
   externalSubUrl?: string | null;
+  userAgent?: string | null;
   ytSession?: YtResolvedVideo | null;
   ytQuality?: number;
   ytSponsorBlock?: boolean;
@@ -68,6 +69,7 @@ interface PlayerViewProps {
   onYtSwitchQuality?: (height: number, currentSec: number) => void;
   onYtToggleSponsorBlock?: (enabled: boolean) => void;
   onYtDownload?: (url: string, title: string, mode: string) => void;
+  onRetryYouTube?: () => void;
   onBack: () => void;
 }
 
@@ -116,6 +118,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   storageKey,
   externalAudioUrl,
   externalSubUrl,
+  userAgent,
   ytSession,
   ytQuality,
   ytSponsorBlock = true,
@@ -135,6 +138,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   onYtSwitchQuality,
   onYtToggleSponsorBlock,
   onYtDownload,
+  onRetryYouTube,
   onBack
 }) => {
   const [snap, setSnap] = useState<PlayerSnapshot | null>(null);
@@ -225,6 +229,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       audioTrackId: vp.audioTrackId,
       externalSubPath: externalSubUrl || vp.externalSubPath,
       externalAudioUrl: externalAudioUrl || null,
+      userAgent: userAgent || null,
       saturation: vp.saturation,
       contrast: vp.contrast,
       brightness: vp.brightness,
@@ -243,7 +248,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       flashToast(`Ti\u1EBFp t\u1EE5c t\u1EEB ${formatSec(startSec)}`);
     }
     bumpHud();
-  }, [target, externalAudioUrl, startSec]);
+  }, [target, externalAudioUrl, userAgent, startSec]);
 
   useEffect(() => {
     const onUnload = () => persistIfValid();
@@ -301,6 +306,9 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               break;
             }
           }
+        }
+        if (s.active && s.idleActive && !s.positionValid && s.durationSec <= 0 && Date.now() - openedAtRef.current > 3000) {
+          setErrorMsg("Kh\u00F4ng th\u1EC3 ph\u00E1t lu\u1ED3ng video n\u00E0y (m\u00E1y ch\u1EE7 t\u1EEB ch\u1ED1i ho\u1EB7c li\u00EAn k\u1EBFt h\u1EBFt h\u1EA1n).");
         }
         if (s.eofReached && !eofHandledRef.current) {
           eofHandledRef.current = true;
@@ -671,24 +679,60 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         </div>
       )}
 
-      {errorMsg && (
+      {!errorMsg && (!snap || (!snap.positionValid && snap.videoWidth === 0)) && (
         <div
-          className="player-hud-dark"
           style={{
             position: "absolute",
-            top: "50%",
-            left: "50%",
-            transform: "translate(-50%, -50%)",
-            padding: "16px 22px",
-            borderRadius: 16,
-            maxWidth: 440,
-            textAlign: "center",
+            inset: 0,
+            background: "rgba(8, 12, 20, 0.90)",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 10,
+            zIndex: 25,
+            pointerEvents: "none"
+          }}
+        >
+          <div style={{ fontSize: 14, fontWeight: 700, color: "#fff" }}>{"\u0110ang n\u1EA1p lu\u1ED3ng video..."}</div>
+          <div style={{ fontSize: 12, color: "rgba(255,255,255,0.68)", maxWidth: 420, textAlign: "center", padding: "0 16px" }}>
+            {title}
+          </div>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            background: "rgba(8, 12, 20, 0.92)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
             zIndex: 50
           }}
         >
-          <div style={{ fontWeight: 700, color: "#FF5C8A", marginBottom: 8 }}>{"Kh\u00F4ng th\u1EC3 ph\u00E1t video"}</div>
-          <div style={{ fontSize: 13, color: "#fff", marginBottom: 12 }}>{errorMsg}</div>
-          <button className="pill-btn active" onClick={handleExit}>{"Quay l\u1EA1i"}</button>
+          <div
+            className="player-hud-dark"
+            style={{
+              padding: "18px 24px",
+              borderRadius: 16,
+              maxWidth: 460,
+              textAlign: "center"
+            }}
+          >
+            <div style={{ fontWeight: 700, color: "#FF5C8A", marginBottom: 8 }}>{"Kh\u00F4ng th\u1EC3 ph\u00E1t video"}</div>
+            <div style={{ fontSize: 13, color: "#fff", marginBottom: 14, lineHeight: 1.45 }}>{errorMsg}</div>
+            <div style={{ display: "flex", justifyContent: "center", gap: 8 }}>
+              {ytSession && onRetryYouTube && (
+                <button className="pill-btn active" onClick={() => { setErrorMsg(null); onRetryYouTube(); }}>
+                  {"Th\u1EED l\u1EA1i (t\u1EA3i link m\u1EDBi)"}
+                </button>
+              )}
+              <button className="pill-btn" onClick={handleExit}>{"Quay l\u1EA1i"}</button>
+            </div>
+          </div>
         </div>
       )}
 

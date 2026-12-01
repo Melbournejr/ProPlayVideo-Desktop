@@ -67,6 +67,7 @@ export interface PerVideoPrefs {
 
 export interface PlaybackInitOptions extends GlobalPlayerPrefs, PerVideoPrefs {
   externalAudioUrl?: string | null;
+  userAgent?: string | null;
 }
 
 export interface StreamEntry {
@@ -156,6 +157,7 @@ export interface AudioTrackInfo {
 
 export interface PlayerSnapshot {
   active: boolean;
+  idleActive: boolean;
   isPlaying: boolean;
   positionValid: boolean;
   positionSec: number;
@@ -354,6 +356,7 @@ export interface YtQualityOption {
   label: string;
   videoUrl: string;
   audioUrl: string | null;
+  userAgent?: string | null;
   fps: number;
   ext: string;
 }

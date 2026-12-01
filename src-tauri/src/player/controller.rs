@@ -63,6 +63,8 @@ pub struct PlaybackInitOptions {
     #[serde(default)]
     pub external_audio_url: Option<String>,
     #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
     pub saturation: i32,
     #[serde(default)]
     pub contrast: i32,
@@ -108,6 +110,7 @@ impl Default for PlaybackInitOptions {
             audio_track_id: None,
             external_sub_path: None,
             external_audio_url: None,
+            user_agent: None,
             saturation: 0,
             contrast: 0,
             brightness: 0,
@@ -126,6 +129,7 @@ impl Default for PlaybackInitOptions {
 #[serde(rename_all = "camelCase")]
 pub struct PlayerSnapshot {
     pub active: bool,
+    pub idle_active: bool,
     pub is_playing: bool,
     pub position_valid: bool,
     pub position_sec: f64,
@@ -163,6 +167,7 @@ impl Default for PlayerSnapshot {
     fn default() -> Self {
         Self {
             active: false,
+            idle_active: true,
             is_playing: false,
             position_valid: false,
             position_sec: 0.0,
@@ -509,6 +514,8 @@ impl PlayerController {
             } else {
                 let _ = mpv.set_string("audio-files", "");
             }
+            let ua_str = opts.user_agent.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("libmpv");
+            let _ = mpv.set_string("user-agent", ua_str);
             mpv.command(&["loadfile", target, "replace"])?;
             let _ = mpv.set_flag("pause", false);
         }
@@ -545,6 +552,7 @@ impl PlayerController {
 
         if let Ok(mut cached) = self.last_snapshot.lock() {
             cached.active = true;
+            cached.idle_active = false;
             cached.position_valid = false;
             cached.position_sec = resume_val.unwrap_or(0.0);
             cached.volume = vol;
@@ -956,7 +964,7 @@ impl PlayerController {
             && (inner.cached_audio_tracks.is_empty() || inner.track_refresh_ticks % 12 == 0);
         inner.track_refresh_ticks = inner.track_refresh_ticks.wrapping_add(1);
 
-        let (has_mpv, paused, pos_opt, dur, vol, spd, vw, vh, eof, new_tracks) =
+        let (has_mpv, idle_act, paused, pos_opt, dur, vol, spd, vw, vh, eof, new_tracks) =
             if let Some(mpv) = &inner.mpv {
                 let tracks = if need_tracks {
                     Some(collect_audio_tracks(mpv))
@@ -965,6 +973,7 @@ impl PlayerController {
                 };
                 (
                     true,
+                    mpv.get_flag("idle-active").unwrap_or(false),
                     mpv.get_flag("pause").unwrap_or(true),
                     mpv.get_double("time-pos"),
                     mpv.get_double("duration").unwrap_or(0.0),
@@ -976,7 +985,7 @@ impl PlayerController {
                     tracks,
                 )
             } else {
-                (false, true, None, 0.0, 100.0, 1.0, 0, 0, false, None)
+                (false, true, true, None, 0.0, 100.0, 1.0, 0, 0, false, None)
             };
 
         if let Some(t) = new_tracks {
@@ -1006,6 +1015,7 @@ impl PlayerController {
 
         let snap = PlayerSnapshot {
             active: inner.active,
+            idle_active: idle_act,
             is_playing: has_mpv && inner.active && !paused,
             position_valid: pos_valid,
             position_sec,

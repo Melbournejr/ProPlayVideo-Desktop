@@ -587,8 +587,9 @@ async fn yt_fetch_feed(
 async fn yt_resolve_video(
     yt: State<'_, YouTubeManager>,
     url: String,
+    force_refresh: Option<bool>,
 ) -> Result<YtResolvedVideo, String> {
-    yt.resolve_video(url).await
+    yt.resolve_video(url, force_refresh.unwrap_or(false)).await
 }
 
 #[tauri::command]
