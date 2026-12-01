@@ -96,6 +96,7 @@ struct CandidateQuality {
     fps: u32,
     ext: String,
     is_hls: bool,
+    has_audio: bool,
 }
 
 struct ParsedYtDlpCandidates {
@@ -492,7 +493,6 @@ async fn probe_url_detailed(
         if let Some(seg_url) = extract_first_hls_segment(text) {
             let mut seg_req = client
                 .get(&seg_url)
-                .header("Range", "bytes=0-1023")
                 .timeout(Duration::from_secs(4));
             for (k, v) in headers {
                 if k.eq_ignore_ascii_case("range")
@@ -562,26 +562,54 @@ async fn select_working_qualities(
 ) -> Result<Vec<YtQualityOption>, String> {
     let mut probe_notes: Vec<String> = Vec::new();
 
-    for (name, bucket) in [
-        ("DASH", https_dash),
-        ("HLS", hls_streams),
-        ("Muxed", https_muxed),
-    ] {
-        if bucket.is_empty() {
-            continue;
+    let dash_sample = https_dash
+        .iter()
+        .find(|q| q.height <= 1080)
+        .or_else(|| https_dash.first())
+        .cloned();
+    let hls_sample = hls_streams
+        .iter()
+        .find(|q| q.height <= 1080)
+        .or_else(|| hls_streams.first())
+        .cloned();
+
+    let dash_fut = async {
+        match dash_sample {
+            Some(ref s) => Some((s.height, probe_candidate_quality(&cm.ipv4_client, s).await)),
+            None => None,
         }
-        let sample = bucket
+    };
+    let hls_fut = async {
+        match hls_sample {
+            Some(ref s) => Some((s.height, probe_candidate_quality(&cm.ipv4_client, s).await)),
+            None => None,
+        }
+    };
+
+    let (dash_res, hls_res) = tokio::join!(dash_fut, hls_fut);
+
+    if let Some((h, res)) = dash_res {
+        match res {
+            Ok(()) => return Ok(proxy_candidates(cm, https_dash)),
+            Err(err) => probe_notes.push(format!("DASH({h}p): {err}")),
+        }
+    }
+    if let Some((h, res)) = hls_res {
+        match res {
+            Ok(()) => return Ok(proxy_candidates(cm, hls_streams)),
+            Err(err) => probe_notes.push(format!("HLS({h}p): {err}")),
+        }
+    }
+
+    if !https_muxed.is_empty() {
+        let sample = https_muxed
             .iter()
             .find(|q| q.height <= 1080)
-            .or_else(|| bucket.first())
+            .or_else(|| https_muxed.first())
             .unwrap();
         match probe_candidate_quality(&cm.ipv4_client, sample).await {
-            Ok(()) => {
-                return Ok(proxy_candidates(cm, bucket));
-            }
-            Err(err) => {
-                probe_notes.push(format!("{name}({}p): {err}", sample.height));
-            }
+            Ok(()) => return Ok(proxy_candidates(cm, https_muxed)),
+            Err(err) => probe_notes.push(format!("Muxed({}p): {err}", sample.height)),
         }
     }
 
@@ -891,6 +919,7 @@ fn parse_yt_dlp_candidates(json_text: &str) -> Result<ParsedYtDlpCandidates, Str
                     fps,
                     ext: "m3u8".to_string(),
                     is_hls: true,
+                    has_audio: has_a,
                 };
                 match hls_map.get(&height) {
                     Some((old_s, _)) if *old_s >= score => {}
@@ -916,6 +945,7 @@ fn parse_yt_dlp_candidates(json_text: &str) -> Result<ParsedYtDlpCandidates, Str
                     fps,
                     ext,
                     is_hls: false,
+                    has_audio: false,
                 };
                 match https_dash_map.get(&height) {
                     Some((old_s, _)) if *old_s >= score => {}
@@ -936,6 +966,7 @@ fn parse_yt_dlp_candidates(json_text: &str) -> Result<ParsedYtDlpCandidates, Str
                     fps,
                     ext,
                     is_hls: false,
+                    has_audio: true,
                 };
                 match https_muxed_map.get(&h_key) {
                     Some((old_s, _)) if *old_s >= score => {}
@@ -958,9 +989,8 @@ fn parse_yt_dlp_candidates(json_text: &str) -> Result<ParsedYtDlpCandidates, Str
 
     // Doi voi HLS: neu la video-only HLS va co audio HLS thi ghep cung HLS audio; neu HLS da co san tieng (score >= 4000) thi de audio_url = None
     let mut hls_streams: Vec<CandidateQuality> = Vec::new();
-    for (_, (sc, mut q)) in hls_map.into_iter().rev() {
-        let already_muxed = sc >= 4000.0;
-        if !already_muxed {
+    for (_, (_, mut q)) in hls_map.into_iter().rev() {
+        if !q.has_audio {
             if let Some((_, ref aurl, ref ahdr)) = best_hls_audio {
                 q.audio_url = Some(aurl.clone());
                 q.audio_headers = ahdr.clone();
@@ -996,6 +1026,7 @@ fn parse_yt_dlp_candidates(json_text: &str) -> Result<ParsedYtDlpCandidates, Str
                 fps: 30,
                 ext: if is_hls { "m3u8".to_string() } else { "mp4".to_string() },
                 is_hls,
+                has_audio: true,
             };
             if is_hls {
                 hls_streams.push(entry);
@@ -1452,52 +1483,29 @@ impl YouTubeManager {
         let use_cookies = is_logged_in();
         let clean_for_dlp = clean.clone();
 
-        // Luot 1 (sieu nhanh): 1 client duy nhat + bo qua tai trang watch HTML de tranh loi "The page needs to be reloaded."
+        // Luot 1: Dung thang cau hinh mac dinh cua yt-dlp (da kiem chung tra ve du 1080p60/1440p60 ngay lan dau)
         let dlp_fut = tauri::async_runtime::spawn_blocking(move || {
-            if use_cookies {
-                match Self::run_extract_candidates(
-                    &clean_for_dlp,
-                    "youtube:player_client=tv;player_skip=webpage,configs;skip=translated_subs",
-                    true,
-                ) {
-                    Ok(c) => Ok(c),
-                    Err(e1) => Self::run_extract_candidates(
-                        &clean_for_dlp,
-                        "youtube:player_client=mweb,web_safari;player_skip=webpage;skip=translated_subs",
-                        true,
-                    )
-                    .map_err(|_| e1),
-                }
-            } else {
-                Self::run_extract_candidates(
-                    &clean_for_dlp,
-                    "youtube:player_client=android_vr,tv_simply;player_skip=webpage,configs;skip=translated_subs",
-                    false,
-                )
-            }
+            Self::run_extract_candidates(
+                &clean_for_dlp,
+                "youtube:skip=translated_subs",
+                use_cookies,
+            )
         });
 
         let sb_fut = fetch_sponsor_segments(&vid_id);
         let (dlp_res, sponsor_segs) = tokio::join!(dlp_fut, sb_fut);
         let mut parsed_res = dlp_res.map_err(|e| e.to_string())?;
 
-        // Neu cookie bi het han/xoay vong -> tu dong lam moi ngam tu WebView2 roi thu lai 1 lan
+        // Chi lam moi cookie ngam neu phien Google bi het han/reloaded
         if parsed_res.is_err() && use_cookies {
             if crate::youtube::auth::silent_refresh_cookies(app.clone()).await.is_ok() {
                 let retry_url = clean.clone();
                 let retry_res = tauri::async_runtime::spawn_blocking(move || {
                     Self::run_extract_candidates(
                         &retry_url,
-                        "youtube:player_client=tv;player_skip=webpage,configs;skip=translated_subs",
+                        "youtube:skip=translated_subs",
                         true,
                     )
-                    .or_else(|_| {
-                        Self::run_extract_candidates(
-                            &retry_url,
-                            "youtube:player_client=mweb,web_safari;player_skip=webpage;skip=translated_subs",
-                            true,
-                        )
-                    })
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1507,13 +1515,13 @@ impl YouTubeManager {
             }
         }
 
-        // Du phong cuoi cung (che do khach khong gui cookie neu phien dang nhap van loi)
+        // Du phong che do khach neu tai khoan van loi
         if parsed_res.is_err() && use_cookies {
             let guest_url = clean.clone();
             if let Ok(Ok(guest_parsed)) = tauri::async_runtime::spawn_blocking(move || {
                 Self::run_extract_candidates(
                     &guest_url,
-                    "youtube:player_client=android_vr,tv_simply;player_skip=webpage,configs;skip=translated_subs",
+                    "youtube:skip=translated_subs",
                     false,
                 )
             })
