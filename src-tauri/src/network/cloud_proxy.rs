@@ -150,13 +150,15 @@ impl CloudManager {
         self.last_yt_error.lock().ok().and_then(|g| g.clone())
     }
 
-    pub fn register_yt_stream(&self, url: String, headers: Vec<(String, String)>) -> String {
+    pub fn register_yt_stream(&self, url: String, headers: Vec<(String, String)>, ext: &str) -> String {
         let port = self.get_port();
         if port == 0 {
             return url;
         }
+        let clean_ext = ext.trim().trim_start_matches('.');
+        let suffix = if clean_ext.is_empty() { "mp4" } else { clean_ext };
         let seq = self.yt_seq.fetch_add(1, Ordering::Relaxed);
-        let id = format!("yt_{seq}");
+        let id = format!("yt_{seq}.{suffix}");
         if let Ok(mut reg) = self.yt_streams.lock() {
             reg.map.insert(id.clone(), ProxiedYtStream { url, headers });
             reg.order.push_back(id.clone());
@@ -474,7 +476,7 @@ fn rewrite_uri_attr(cm: &CloudManager, line: &str, headers: &[(String, String)])
     if !orig_url.starts_with("http://") && !orig_url.starts_with("https://") {
         return line.to_string();
     }
-    let proxied = cm.register_yt_stream(orig_url.to_string(), headers.to_vec());
+    let ext = if orig_url.contains(".m3u8") || orig_url.contains("manifest/hls") { "m3u8" } else { "mp4" }; let proxied = cm.register_yt_stream(orig_url.to_string(), headers.to_vec(), ext);
     format!("{}{}{}", &line[..url_start], proxied, &rest[rel_end..])
 }
 
@@ -494,7 +496,7 @@ fn rewrite_m3u8_playlist(cm: &CloudManager, text: &str, headers: &[(String, Stri
             }
             out.push('\n');
         } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            let proxied = cm.register_yt_stream(trimmed.to_string(), headers.to_vec());
+            let ext = if trimmed.contains(".m3u8") || trimmed.contains("manifest/hls") { "m3u8" } else if trimmed.contains("mp4") { "m4s" } else { "ts" }; let proxied = cm.register_yt_stream(trimmed.to_string(), headers.to_vec(), ext);
             out.push_str(&proxied);
             out.push('\n');
         } else {

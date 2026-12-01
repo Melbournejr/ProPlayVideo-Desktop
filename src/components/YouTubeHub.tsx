@@ -15,6 +15,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   UserCheck,
@@ -34,6 +35,7 @@ interface YouTubeHubProps {
   ytDownloads: YtDownloadTask[];
   isPro: boolean;
   onPersistState: (next: AppPersistedState) => void;
+  onRecordYtHistory: (card: YtVideoCard) => void;
   onPlayResolved: (resolved: YtResolvedVideo) => void;
   onPlayLocalPath: (path: string, title: string) => void;
   onStartYtDownload: (url: string, title: string, mode: string) => Promise<void>;
@@ -41,10 +43,11 @@ interface YouTubeHubProps {
 }
 
 type YtSection = "home" | "subs" | "history" | "watchlater" | "search" | "downloads";
+type YtPlayMode = "webview" | "mpv";
 
-// Giu nguyen trang thai khi chuyen sang tab Thu vien / Stream / Cai dat roi quay lai
 let cachedEngineStatus: YtEngineStatus | null = null;
 let cachedSection: YtSection = "home";
+let cachedPlayMode: YtPlayMode = "webview";
 let cachedVideos: YtVideoCard[] = [];
 let cachedQuery = "";
 
@@ -60,6 +63,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
   ytDownloads,
   isPro,
   onPersistState,
+  onRecordYtHistory,
   onPlayResolved,
   onPlayLocalPath,
   onStartYtDownload,
@@ -68,6 +72,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
   const [engine, setEngine] = useState<YtEngineStatus | null>(cachedEngineStatus);
   const [mirrorIdx, setMirrorIdx] = useState(0);
   const [section, setSection] = useState<YtSection>(cachedSection);
+  const [playMode, setPlayMode] = useState<YtPlayMode>(cachedPlayMode);
   const [queryInput, setQueryInput] = useState(cachedQuery);
   const [videos, setVideos] = useState<YtVideoCard[]>(cachedVideos);
   const [loadingList, setLoadingList] = useState(false);
@@ -80,6 +85,11 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
   const updateSection = (next: YtSection) => {
     cachedSection = next;
     setSection(next);
+  };
+
+  const updatePlayMode = (next: YtPlayMode) => {
+    cachedPlayMode = next;
+    setPlayMode(next);
   };
 
   const updateVideos = (next: YtVideoCard[]) => {
@@ -111,8 +121,14 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
       setLoginWindowOpened(false);
       refreshEngine();
       flashMsg("\u0110\u00E3 t\u1EF1 \u0111\u1ED9ng l\u01B0u phi\u00EAn \u0111\u0103ng nh\u1EADp Google!");
-    }).then((fn) => { unlisten = fn; }).catch(() => {});
-    return () => { if (unlisten) unlisten(); };
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
   }, [refreshEngine]);
 
   useEffect(() => {
@@ -143,12 +159,50 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
     }
   }, []);
 
-  // Tu dong tai Kham pha 1 lan khi mo tab YouTube lan dau (dung InnerTube nen khong can doi yt-dlp)
   useEffect(() => {
     if (section === "home" && videos.length === 0 && !loadingList) {
       loadFeed("home");
     }
   }, []);
+
+  const openInWebView = async (url: string, title?: string, card?: YtVideoCard) => {
+    setErrMsg(null);
+    try {
+      if (card) onRecordYtHistory(card);
+      await invoke("yt_open_web_player", {
+        url,
+        title: title || null,
+        sponsorBlock: state.ytSponsorBlock
+      });
+    } catch (e) {
+      setErrMsg(String(e));
+    }
+  };
+
+  const openInProStudioMpv = async (url: string, cardId: string) => {
+    if (engine && !engine.installed) {
+      setErrMsg("Ch\u1EBF \u0111\u1ED9 Pro Studio (libmpv) c\u1EA7n t\u1EA3i yt-dlp.exe \u1EDF g\u00F3c tr\u00EAn.");
+      return;
+    }
+    setResolvingId(cardId);
+    setErrMsg(null);
+    try {
+      const resolved = await invoke<YtResolvedVideo>("yt_resolve_video", { url });
+      onPlayResolved(resolved);
+    } catch (e) {
+      setErrMsg(`Kh\u00F4ng m\u1EDF \u0111\u01B0\u1EE3c b\u1EB1ng Pro Studio: ${String(e)}`);
+    } finally {
+      setResolvingId(null);
+    }
+  };
+
+  const handleCardPlay = async (v: YtVideoCard) => {
+    if (playMode === "webview") {
+      await openInWebView(v.url, v.title, v);
+    } else {
+      await openInProStudioMpv(v.url, v.id);
+    }
+  };
 
   const handleSearchOrOpenUrl = async () => {
     const q = queryInput.trim();
@@ -161,7 +215,11 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
       !q.includes("/playlist?list=");
 
     if (isDirectVideo) {
-      await handlePlayCardUrl(q, "direct");
+      if (playMode === "webview") {
+        await openInWebView(q);
+      } else {
+        await openInProStudioMpv(q, "direct");
+      }
       return;
     }
 
@@ -184,23 +242,6 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
     }
   };
 
-  const handlePlayCardUrl = async (url: string, cardId: string) => {
-    if (engine && !engine.installed) {
-      setErrMsg("H\u00E3y b\u1EA5m 'T\u1EA3i yt-dlp.exe' \u1EDF g\u00F3c tr\u00EAn \u0111\u1EC3 ph\u00E1t video YouTube.");
-      return;
-    }
-    setResolvingId(cardId);
-    setErrMsg(null);
-    try {
-      const resolved = await invoke<YtResolvedVideo>("yt_resolve_video", { url });
-      onPlayResolved(resolved);
-    } catch (e) {
-      setErrMsg(`Kh\u00F4ng m\u1EDF \u0111\u01B0\u1EE3c video YouTube: ${String(e)}`);
-    } finally {
-      setResolvingId(null);
-    }
-  };
-
   const activeDlCount = useMemo(
     () => ytDownloads.filter((t) => t.status === "downloading").length,
     [ytDownloads]
@@ -215,7 +256,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
 
   return (
     <div style={{ maxWidth: 1040, margin: "0 auto", display: "flex", flexDirection: "column", gap: 12 }}>
-      {/* Top Engine & Google Account Bar */}
+      {/* Top Engine, Hybrid Mode & Google Account Bar */}
       <div className="media-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 10, cursor: "default" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -239,12 +280,22 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <button
+              className="pill-btn active"
+              style={{ height: 30, fontSize: 11.5 }}
+              title="M\u1EDF trang ch\u1EE7 YouTube tr\u1EF1c ti\u1EBFp trong tr\u00ECnh ph\u00E1t ch\u1EB7n qu\u1EA3ng c\u00E1o"
+              onClick={() => openInWebView("https://www.youtube.com/", "YouTube")}
+            >
+              <ExternalLink size={12} />
+              <span>{"M\u1EDF YouTube"}</span>
+            </button>
+
             <select
               className="glass-select"
               style={{ height: 30, fontSize: 11.5 }}
               value={state.ytPreferredQuality}
               onChange={(e) => onPersistState({ ...state, ytPreferredQuality: Number(e.target.value) })}
-              title="\u0110\u1ED9 ph\u00E2n gi\u1EA3i \u01B0u ti\u00EAn"
+              title="\u0110\u1ED9 ph\u00E2n gi\u1EA3i \u01B0u ti\u00EAn (Pro Studio)"
             >
               <option value={2160}>{"\u01AFu ti\u00EAn 4K"}</option>
               <option value={1440}>{"\u01AFu ti\u00EAn 2K"}</option>
@@ -401,13 +452,39 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           </div>
         </div>
 
+        {/* Hybrid Playback Mode Switcher */}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, paddingTop: 6, borderTop: "1px solid var(--card-border)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 600 }}>{"Ch\u1EBF \u0111\u1ED9 ph\u00E1t m\u1EB7c \u0111\u1ECBnh:"}</span>
+            <button
+              className={`pill-btn ${playMode === "webview" ? "active" : ""}`}
+              style={{ height: 28, fontSize: 11.5 }}
+              onClick={() => updatePlayMode("webview")}
+            >
+              <Play size={12} />
+              <span>{"T\u1EE9c th\u00EC (WebView2 \u2022 4K HDR)"}</span>
+            </button>
+            <button
+              className={`pill-btn ${playMode === "mpv" ? "active" : ""}`}
+              style={{ height: 28, fontSize: 11.5 }}
+              onClick={() => updatePlayMode("mpv")}
+            >
+              <Sparkles size={12} />
+              <span>{"Pro Studio (libmpv \u2022 M\u00E0u & EQ)"}</span>
+            </button>
+          </div>
+          <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+            {"M\u1EB9o: B\u1EA5m icon \u2728 tr\u00EAn m\u1ED7i th\u1EBB video \u0111\u1EC3 m\u1EDF nhanh b\u1EB1ng Pro Studio (libmpv)"}
+          </span>
+        </div>
+
         {engine && (!engine.installed || engine.updating) && (
           <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 6, borderTop: "1px solid var(--card-border)" }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 12 }}>
               <span style={{ color: "var(--text-secondary)" }}>
                 {engine.updating
                   ? engine.message
-                  : "C\u1EA7n t\u1EA3i b\u1ED9 gi\u1EA3i m\u00E3 yt-dlp.exe (~15MB) v\u00E0o AppData 1 l\u1EA7n \u0111\u1EC3 ph\u00E1t & t\u1EA3i YouTube 4K kh\u00F4ng qu\u1EA3ng c\u00E1o."}
+                  : "Ch\u1EBF \u0111\u1ED9 T\u1EE9c th\u00EC (WebView2) ch\u1EA1y ngay kh\u00F4ng c\u1EA7n t\u1EA3i g\u00EC. T\u1EA3i yt-dlp + Deno n\u1EBFu mu\u1ED1n d\u00F9ng Pro Studio (libmpv) ho\u1EB7c T\u1EA3i video v\u1EC1 m\u00E1y."}
               </span>
               <div style={{ display: "flex", gap: 5 }}>
                 {["GitHub", "CDN 1", "CDN 2"].map((lbl, idx) => (
@@ -613,7 +690,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
             </div>
           ) : displayList.length === 0 ? (
             <div className="media-card" style={{ justifyContent: "center", padding: 36, color: "var(--text-secondary)", cursor: "default" }}>
-              {"Kh\u00F4ng c\u00F3 video n\u00E0o \u1EDF m\u1EE5c n\u00E0y. H\u00E3y t\u00ECm ki\u1EBFm ho\u1EB7c d\u00E1n link YouTube \u1EDF thanh tr\u00EAn."}
+              {"Kh\u00F4ng c\u00F3 video n\u00E0o \u1EDF m\u1EE5c n\u00E0y. H\u00E3y t\u00ECm ki\u1EBFm ho\u1EB7c b\u1EA5m 'M\u1EDF YouTube' \u1EDF tr\u00EAn."}
             </div>
           ) : (
             <div className="video-grid">
@@ -626,7 +703,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
                     key={`${v.id}_${v.url}`}
                     className="folder-tile"
                     style={{ opacity: isResolving ? 0.72 : 1 }}
-                    onClick={() => handlePlayCardUrl(v.url, v.id)}
+                    onClick={() => handleCardPlay(v)}
                   >
                     <div className="thumb-box" style={{ width: "100%", aspectRatio: "16 / 9", borderRadius: 0 }}>
                       <img
@@ -652,7 +729,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
                             fontWeight: 700
                           }}
                         >
-                          {"\u0110ang m\u1EDF..."}
+                          {"\u0110ang m\u1EDF Pro Studio..."}
                         </div>
                       )}
                       {pct > 0 && (
@@ -681,6 +758,14 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
                           {[v.channel, formatViews(v.viewCount)].filter(Boolean).join(" \u2022 ") || "YouTube"}
                         </div>
                         <div style={{ display: "flex", gap: 4 }} onClick={(e) => e.stopPropagation()}>
+                          <button
+                            className="icon-btn"
+                            style={{ width: 26, height: 26 }}
+                            title="M\u1EDF b\u1EB1ng Pro Studio (libmpv \u2022 Ch\u1EC9nh m\u00E0u/EQ/Ban \u0111\u00EAm)"
+                            onClick={() => openInProStudioMpv(v.url, v.id)}
+                          >
+                            <Sparkles size={13} color="var(--accent)" />
+                          </button>
                           <button
                             className="icon-btn"
                             style={{ width: 26, height: 26 }}

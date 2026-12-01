@@ -1588,6 +1588,7 @@ export const App: React.FC = () => {
             ytDownloads={ytDownloads}
             isPro={isPro}
             onPersistState={persistState}
+            onRecordYtHistory={(card) => { const cur = stateRef.current; persistState({ ...cur, ytHistory: [card, ...cur.ytHistory.filter((x) => x.id !== card.id)].slice(0, 60) }); }}
             onPlayResolved={(resolved) => openYouTubeResolved(resolved)}
             onPlayLocalPath={(path, title) => {
               setPlayerSession({

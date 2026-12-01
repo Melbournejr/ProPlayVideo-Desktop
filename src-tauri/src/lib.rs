@@ -33,6 +33,7 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, State, WebviewWindow};
 use updater::ota::{OtaCheckResult, OtaDownloadStatus, OtaManager};
 use vault::manager::{VaultItemView, VaultManager, VaultOpProgress, VaultStatus};
 use youtube::auth as yt_auth;
+use youtube::web_player as yt_web;
 use youtube::yt_dlp::{YouTubeManager, YtDownloadTask, YtEngineStatus, YtResolvedVideo};
 
 fn extract_win32_wid(window: &WebviewWindow) -> Result<i64, String> {
@@ -540,6 +541,22 @@ fn yt_install_or_update_engine(
 }
 
 #[tauri::command]
+async fn yt_open_web_player(
+    app: AppHandle,
+    url: String,
+    title: Option<String>,
+    sponsor_block: Option<bool>,
+) -> Result<(), String> {
+    yt_web::open_web_player(&app, url, title, sponsor_block.unwrap_or(true))
+}
+
+#[tauri::command]
+async fn yt_close_web_player(app: AppHandle) -> Result<(), String> {
+    yt_web::close_web_player(&app);
+    Ok(())
+}
+
+#[tauri::command]
 async fn yt_open_login_window(app: AppHandle) -> Result<(), String> {
     yt_auth::open_login_window(&app)
 }
@@ -547,6 +564,7 @@ async fn yt_open_login_window(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn yt_close_login_window(app: AppHandle) -> Result<(), String> {
     yt_auth::close_login_window(&app);
+    yt_web::close_web_player(&app);
     Ok(())
 }
 
@@ -911,6 +929,7 @@ fn win_close(app: AppHandle) {
     let lan = app.state::<LanServerManager>();
     lan.stop();
     yt_auth::close_login_window(&app);
+    yt_web::close_web_player(&app);
     app.exit(0);
 }
 
@@ -976,10 +995,11 @@ pub fn run() {
                     app_h.state::<VaultManager>().lock();
                     app_h.state::<LanServerManager>().stop();
                     yt_auth::close_login_window(app_h);
+                    yt_web::close_web_player(app_h);
                     app_h.exit(0);
-                } else if window.label() == "yt_login" {
+                } else if window.label() == "yt_login" || window.label() == "yt_player" {
                     let app_h = window.app_handle();
-                    if let Some(wv) = app_h.get_webview_window("yt_login") {
+                    if let Some(wv) = app_h.get_webview_window(window.label()) {
                         if yt_auth::capture_login_cookies_from_window(&wv, false).is_ok() {
                             let _ = app_h.emit("yt-login-updated", ());
                         }
@@ -1074,6 +1094,8 @@ pub fn run() {
             vault_get_op_progress,
             yt_get_engine_status,
             yt_install_or_update_engine,
+            yt_open_web_player,
+            yt_close_web_player,
             yt_open_login_window,
             yt_close_login_window,
             yt_capture_login_cookies,

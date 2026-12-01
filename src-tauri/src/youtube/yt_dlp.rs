@@ -534,11 +534,25 @@ fn proxy_candidates(cm: &CloudManager, list: Vec<CandidateQuality>) -> Vec<YtQua
     let mut audio_cache: HashMap<String, String> = HashMap::new();
     list.into_iter()
         .map(|c| {
-            let proxied_video = cm.register_yt_stream(c.video_url, c.video_headers.clone());
+            let v_ext = if c.is_hls {
+                "m3u8"
+            } else if c.ext == "webm" {
+                "webm"
+            } else {
+                "mp4"
+            };
+            let proxied_video = cm.register_yt_stream(c.video_url, c.video_headers.clone(), v_ext);
             let proxied_audio = c.audio_url.map(|aurl| {
+                let a_ext = if aurl.contains(".m3u8") || aurl.contains("manifest/hls") {
+                    "m3u8"
+                } else if aurl.contains("webm") {
+                    "webm"
+                } else {
+                    "m4a"
+                };
                 audio_cache
                     .entry(aurl.clone())
-                    .or_insert_with(|| cm.register_yt_stream(aurl, c.audio_headers.clone()))
+                    .or_insert_with(|| cm.register_yt_stream(aurl, c.audio_headers.clone(), a_ext))
                     .clone()
             });
             YtQualityOption {

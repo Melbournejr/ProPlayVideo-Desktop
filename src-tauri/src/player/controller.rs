@@ -515,6 +515,9 @@ impl PlayerController {
             }
             let ua_str = opts.user_agent.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("libmpv");
             let _ = mpv.set_string("user-agent", ua_str);
+            if target.starts_with("http://") || target.starts_with("https://") {
+                let _ = mpv.set_string("demuxer-lavf-o", "allowed_extensions=ALL");
+            }
             mpv.command(&["loadfile", target, "replace"])?;
             let _ = mpv.set_flag("pause", false);
         }
