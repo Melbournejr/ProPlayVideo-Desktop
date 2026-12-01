@@ -571,7 +571,7 @@ fn parse_yt_dlp_progress_line(line: &str) -> Option<(f64, String)> {
     }
     let pct_pos = line.find('%')?;
     let before = line[..pct_pos].trim_end();
-    let num_str = before.rsplit_whitespace().next()?;
+    let num_str = before.split_whitespace().next_back()?;
     let pct = num_str.parse::<f64>().ok()?;
     let speed = if let Some(at_pos) = line.find(" at ") {
         let rest = &line[at_pos + 4..];

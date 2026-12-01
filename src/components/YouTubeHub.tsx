@@ -268,7 +268,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
                     try {
                       await invoke("yt_open_login_window");
                       setLoginWindowOpened(true);
-                      flashMsg("\u0110\u00E3 m\u1EDF c\u1EEDa s\u1ED5 YouTube. \u0110\u0103ng nh\u1EADp xong b\u1EA5m 'L\u01B0u phi\u00EA}n Google'!");
+                      flashMsg("\u0110\u00E3 m\u1EDF c\u1EEDa s\u1ED5 YouTube. \u0110\u0103ng nh\u1EADp xong b\u1EA5m 'L\u01B0u phi\u00EAn Google'!");
                     } catch (e) {
                       setErrMsg(String(e));
                     }
@@ -286,7 +286,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
                         const count = await invoke<number>("yt_capture_login_cookies");
                         setLoginWindowOpened(false);
                         await refreshEngine();
-                        flashMsg(`\u0110\u00E3 l\u01B0u phi\u00EA}n Google (${count} cookies)!`);
+                        flashMsg(`\u0110\u00E3 l\u01B0u phi\u00EAn Google (${count} cookies)!`);
                         setSection("home");
                         loadFeed("home");
                       } catch (e) {
@@ -295,7 +295,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
                     }}
                   >
                     <CheckCircle2 size={12} />
-                    <span>{"L\u01B0u phi\u00EA}n Google"}</span>
+                    <span>{"L\u01B0u phi\u00EAn Google"}</span>
                   </button>
                 )}
                 <button
