@@ -1,0 +1,652 @@
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  CheckCircle2,
+  Clock,
+  Download,
+  ExternalLink,
+  EyeOff,
+  FastForward,
+  Flame,
+  History,
+  LogIn,
+  LogOut,
+  Play,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Trash2,
+  Upload,
+  UserCheck,
+  X,
+  Youtube
+} from "lucide-react";
+import {
+  AppPersistedState,
+  YtDownloadTask,
+  YtEngineStatus,
+  YtResolvedVideo,
+  YtVideoCard
+} from "../types";
+
+interface YouTubeHubProps {
+  state: AppPersistedState;
+  ytDownloads: YtDownloadTask[];
+  isPro: boolean;
+  onPersistState: (next: AppPersistedState) => void;
+  onPlayResolved: (resolved: YtResolvedVideo) => void;
+  onPlayLocalPath: (path: string, title: string) => void;
+  onStartYtDownload: (url: string, title: string, mode: string) => Promise<void>;
+  onRefreshYtDownloads: () => void;
+}
+
+type YtSection = "home" | "subs" | "history" | "watchlater" | "search" | "downloads";
+
+function formatViews(v: number): string {
+  if (!v || v <= 0) return "";
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M l\u01B0\u1EE3t xem`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(0)}K l\u01B0\u1EE3t xem`;
+  return `${v} l\u01B0\u1EE3t xem`;
+}
+
+export const YouTubeHub: React.FC<YouTubeHubProps> = ({
+  state,
+  ytDownloads,
+  isPro,
+  onPersistState,
+  onPlayResolved,
+  onPlayLocalPath,
+  onStartYtDownload,
+  onRefreshYtDownloads
+}) => {
+  const [engine, setEngine] = useState<YtEngineStatus | null>(null);
+  const [mirrorIdx, setMirrorIdx] = useState(0);
+  const [section, setSection] = useState<YtSection>("home");
+  const [queryInput, setQueryInput] = useState("");
+  const [videos, setVideos] = useState<YtVideoCard[]>([]);
+  const [loadingList, setLoadingList] = useState(false);
+  const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const [loginWindowOpened, setLoginWindowOpened] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  const flashMsg = (text: string) => {
+    setErrMsg(null);
+    setStatusMsg(text);
+    window.setTimeout(() => setStatusMsg((p) => (p === text ? null : p)), 3400);
+  };
+
+  const refreshEngine = useCallback(async () => {
+    try {
+      const st = await invoke<YtEngineStatus>("yt_get_engine_status");
+      setEngine(st);
+      return st;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshEngine();
+  }, [refreshEngine]);
+
+  // Poll yt-dlp download progress when updating
+  useEffect(() => {
+    if (!engine?.updating) return;
+    const id = window.setInterval(async () => {
+      const st = await refreshEngine();
+      if (st && !st.updating && st.installed) {
+        flashMsg(`\u0110\u00E3 c\u00E0i xong yt-dlp ${st.version}`);
+      }
+    }, 300);
+    return () => window.clearInterval(id);
+  }, [engine?.updating, refreshEngine]);
+
+  const loadFeed = useCallback(
+    async (kind: "home" | "subs" | "history" | "watchlater") => {
+      if (!engine?.installed) return;
+      setLoadingList(true);
+      setErrMsg(null);
+      try {
+        const list = await invoke<YtVideoCard[]>("yt_fetch_feed", { feedKind: kind });
+        setVideos(list);
+      } catch (e) {
+        setVideos([]);
+        setErrMsg(String(e));
+      } finally {
+        setLoadingList(false);
+      }
+    },
+    [engine?.installed]
+  );
+
+  // Auto-load home feed once engine is ready
+  useEffect(() => {
+    if (engine?.installed && section === "home" && videos.length === 0 && !loadingList) {
+      loadFeed("home");
+    }
+  }, [engine?.installed, engine?.loggedIn]);
+
+  const handleSearchOrOpenUrl = async () => {
+    const q = queryInput.trim();
+    if (!q) return;
+    if (!engine?.installed) {
+      setErrMsg("H\u00E3y b\u1EA5m 'T\u1EA3i yt-dlp.exe' tr\u01B0\u1EDBc khi s\u1EED d\u1EE5ng YouTube.");
+      return;
+    }
+    const isDirectVideo =
+      /^https?:\/\//i.test(q) &&
+      (q.includes("watch?v=") || q.includes("youtu.be/") || q.includes("/shorts/") || q.includes("/live/")) &&
+      !q.includes("/playlist?list=");
+
+    if (isDirectVideo) {
+      await handlePlayCardUrl(q, "direct");
+      return;
+    }
+
+    setSection("search");
+    setLoadingList(true);
+    setErrMsg(null);
+    try {
+      const list = await invoke<YtVideoCard[]>("yt_search", { query: q });
+      setVideos(list);
+      if (list.length === 0) {
+        flashMsg("Kh\u00F4ng t\u00ECm th\u1EA5y video ph\u00F9 h\u1EE3p");
+      }
+    } catch (e) {
+      setErrMsg(String(e));
+    } finally {
+      setLoadingList(false);
+    }
+  };
+
+  const handlePlayCardUrl = async (url: string, cardId: string) => {
+    setResolvingId(cardId);
+    setErrMsg(null);
+    try {
+      const resolved = await invoke<YtResolvedVideo>("yt_resolve_video", { url });
+      onPlayResolved(resolved);
+    } catch (e) {
+      setErrMsg(`Kh\u00F4ng m\u1EDF \u0111\u01B0\u1EE3c video YouTube: ${String(e)}`);
+    } finally {
+      setResolvingId(null);
+    }
+  };
+
+  const activeDlCount = useMemo(
+    () => ytDownloads.filter((t) => t.status === "downloading").length,
+    [ytDownloads]
+  );
+
+  const displayList = useMemo(() => {
+    if (section === "history" && !engine?.loggedIn) {
+      return state.ytHistory;
+    }
+    return videos;
+  }, [section, engine?.loggedIn, state.ytHistory, videos]);
+
+  return (
+    <div style={{ maxWidth: 1040, margin: "0 auto", display: "flex", flexDirection: "column", gap: 12 }}>
+      {/* Top Engine & Google Account Bar */}
+      <div className="media-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 10, cursor: "default" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <Youtube size={19} color="#FF3B30" />
+            <span style={{ fontWeight: 700, fontSize: 14.5 }}>{"YouTube Pro (Kh\u00F4ng qu\u1EA3ng c\u00E1o)"}</span>
+            {engine?.installed ? (
+              <span className="badge-success mono">{`yt-dlp ${engine.version || "OK"}`}</span>
+            ) : (
+              <span className="badge-danger">{"Ch\u01B0a c\u00E0i yt-dlp"}</span>
+            )}
+            {engine?.loggedIn ? (
+              <span className="badge-success">
+                <UserCheck size={11} />
+                <span>{"\u0110\u00E3 \u0111\u0103ng nh\u1EADp Google"}</span>
+              </span>
+            ) : (
+              <span className="badge">{"Ch\u1EBF \u0111\u1ED9 kh\u00E1ch"}</span>
+            )}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {/* Quality Preference */}
+            <select
+              className="glass-select"
+              style={{ height: 30, fontSize: 11.5 }}
+              value={state.ytPreferredQuality}
+              onChange={(e) => onPersistState({ ...state, ytPreferredQuality: Number(e.target.value) })}
+              title="\u0110\u1ED9 ph\u00E2n gi\u1EA3i \u01B0u ti\u00EAn"
+            >
+              <option value={2160}>{"\u01AFu ti\u00EAn 4K"}</option>
+              <option value={1440}>{"\u01AFu ti\u00EAn 2K"}</option>
+              <option value={1080}>{"\u01AFu ti\u00EAn 1080p"}</option>
+              <option value={720}>{"\u01AFu ti\u00EAn 720p"}</option>
+              <option value={480}>{"\u01AFu ti\u00EAn 480p"}</option>
+            </select>
+
+            <button
+              className={`pill-btn ${state.ytSponsorBlock ? "active" : ""}`}
+              style={{ height: 30, fontSize: 11.5 }}
+              title="T\u1EF1 \u0111\u1ED9ng tua qua qu\u1EA3ng c\u00E1o nh\u00E0 t\u00E0i tr\u1EE3 trong video"
+              onClick={() => onPersistState({ ...state, ytSponsorBlock: !state.ytSponsorBlock })}
+            >
+              <FastForward size={12} />
+              <span>{state.ytSponsorBlock ? "SponsorBlock: B\u1EACT" : "SponsorBlock: T\u1EAET"}</span>
+            </button>
+
+            <button
+              className={`pill-btn ${state.ytIncognitoDownload ? "active" : ""}`}
+              style={{ height: 30, fontSize: 11.5 }}
+              title="Kh\u00F4ng g\u1EEDi cookie Google khi t\u1EA3i video \u0111\u1EC3 b\u1EA3o v\u1EC7 t\u00E0i kho\u1EA3n"
+              onClick={() => onPersistState({ ...state, ytIncognitoDownload: !state.ytIncognitoDownload })}
+            >
+              <EyeOff size={12} />
+              <span>{state.ytIncognitoDownload ? "T\u1EA3i \u1EA9n danh: B\u1EACT" : "T\u1EA3i \u1EA9n danh: T\u1EAET"}</span>
+            </button>
+
+            {/* Google Account Login / Capture / Logout */}
+            {engine?.loggedIn ? (
+              <button
+                className="pill-btn danger"
+                style={{ height: 30, fontSize: 11.5 }}
+                onClick={async () => {
+                  await invoke("yt_logout").catch(() => {});
+                  setLoginWindowOpened(false);
+                  await refreshEngine();
+                  flashMsg("\u0110\u00E3 \u0111\u0103ng xu\u1EA5t kh\u1ECFi t\u00E0i kho\u1EA3n Google");
+                }}
+              >
+                <LogOut size={12} />
+                <span>{"\u0110\u0103ng xu\u1EA5t"}</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  className="pill-btn active"
+                  style={{ height: 30, fontSize: 11.5 }}
+                  onClick={async () => {
+                    try {
+                      await invoke("yt_open_login_window");
+                      setLoginWindowOpened(true);
+                      flashMsg("\u0110\u00E3 m\u1EDF c\u1EEDa s\u1ED5 YouTube. \u0110\u0103ng nh\u1EADp xong b\u1EA5m 'L\u01B0u phi\u00EA}n Google'!");
+                    } catch (e) {
+                      setErrMsg(String(e));
+                    }
+                  }}
+                >
+                  <LogIn size={12} />
+                  <span>{"\u0110\u0103ng nh\u1EADp Google"}</span>
+                </button>
+                {loginWindowOpened && (
+                  <button
+                    className="pill-btn active"
+                    style={{ height: 30, fontSize: 11.5, background: "#10B981", borderColor: "transparent" }}
+                    onClick={async () => {
+                      try {
+                        const count = await invoke<number>("yt_capture_login_cookies");
+                        setLoginWindowOpened(false);
+                        await refreshEngine();
+                        flashMsg(`\u0110\u00E3 l\u01B0u phi\u00EA}n Google (${count} cookies)!`);
+                        setSection("home");
+                        loadFeed("home");
+                      } catch (e) {
+                        setErrMsg(String(e));
+                      }
+                    }}
+                  >
+                    <CheckCircle2 size={12} />
+                    <span>{"L\u01B0u phi\u00EA}n Google"}</span>
+                  </button>
+                )}
+                <button
+                  className="pill-btn"
+                  style={{ height: 30, fontSize: 11.5 }}
+                  title="Nh\u1EADp t\u1EC7p cookies.txt d\u1EF1 ph\u00F2ng"
+                  onClick={async () => {
+                    try {
+                      const cnt = await invoke<number | null>("yt_import_cookies_file");
+                      if (cnt !== null) {
+                        await refreshEngine();
+                        flashMsg(`\u0110\u00E3 nh\u1EADp ${cnt} d\u00F2ng cookies YouTube`);
+                        loadFeed("home");
+                      }
+                    } catch (e) {
+                      setErrMsg(String(e));
+                    }
+                  }}
+                >
+                  <Upload size={12} />
+                  <span>{"cookies.txt"}</span>
+                </button>
+              </>
+            )}
+
+            <button
+              className="pill-btn"
+              style={{ height: 30, fontSize: 11.5 }}
+              disabled={engine?.updating}
+              onClick={async () => {
+                try {
+                  await invoke("yt_install_or_update_engine", { mirrorIndex: mirrorIdx });
+                  refreshEngine();
+                } catch (e) {
+                  setErrMsg(String(e));
+                }
+              }}
+            >
+              <RefreshCw size={12} />
+              <span>{engine?.updating ? `T\u1EA3i ${engine.percent}%` : engine?.installed ? "C\u1EADp nh\u1EADt yt-dlp" : "T\u1EA3i yt-dlp.exe"}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Engine install/update progress or onboarding banner */}
+        {engine && (!engine.installed || engine.updating) && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 6, borderTop: "1px solid var(--card-border)" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 12 }}>
+              <span style={{ color: "var(--text-secondary)" }}>
+                {engine.updating
+                  ? engine.message
+                  : "C\u1EA7n t\u1EA3i b\u1ED9 gi\u1EA3i m\u00E3 yt-dlp.exe (~15MB) v\u00E0o AppData 1 l\u1EA7n \u0111\u1EC3 xem & t\u1EA3i YouTube 4K kh\u00F4ng qu\u1EA3ng c\u00E1o."}
+              </span>
+              <div style={{ display: "flex", gap: 5 }}>
+                {["GitHub", "CDN 1", "CDN 2"].map((lbl, idx) => (
+                  <button
+                    key={lbl}
+                    className={`pill-btn ${mirrorIdx === idx ? "active" : ""}`}
+                    style={{ height: 26, fontSize: 11, padding: "0 9px" }}
+                    onClick={() => setMirrorIdx(idx)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {engine.updating && (
+              <div style={{ width: "100%", height: 5, background: "rgba(148,163,184,0.22)", borderRadius: 99, overflow: "hidden" }}>
+                <div style={{ width: `${Math.max(5, engine.percent)}%`, height: "100%", background: "var(--accent)", transition: "width 0.2s ease" }} />
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Search / Paste YouTube Link Bar */}
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ position: "relative", flex: 1, minWidth: 240 }}>
+            <Search size={14} style={{ position: "absolute", left: 11, top: "50%", transform: "translateY(-50%)", color: "var(--text-secondary)" }} />
+            <input
+              className="glass-input"
+              style={{ height: 36, paddingLeft: 32 }}
+              value={queryInput}
+              onChange={(e) => setQueryInput(e.target.value)}
+              placeholder={"T\u00ECm video YouTube ho\u1EB7c d\u00E1n link Video / Shorts / Playlist / Live..."}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") handleSearchOrOpenUrl();
+              }}
+            />
+          </div>
+          <button
+            className="pill-btn active"
+            style={{ height: 36 }}
+            disabled={loadingList || resolvingId === "direct"}
+            onClick={handleSearchOrOpenUrl}
+          >
+            <Search size={14} />
+            <span>{resolvingId === "direct" ? "\u0110ang m\u1EDF..." : "T\u00ECm / Ph\u00E1t"}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Sub-navigation Pills */}
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+        <div className="segmented-bar">
+          <button
+            className={`segmented-item ${section === "home" ? "active" : ""}`}
+            onClick={() => {
+              setSection("home");
+              loadFeed("home");
+            }}
+          >
+            <Flame size={13} />
+            <span>{engine?.loggedIn ? "\u0110\u1EC1 xu\u1EA5t" : "Kh\u00E1m ph\u00E1"}</span>
+          </button>
+          <button
+            className={`segmented-item ${section === "subs" ? "active" : ""}`}
+            onClick={() => {
+              setSection("subs");
+              loadFeed("subs");
+            }}
+          >
+            <UserCheck size={13} />
+            <span>{"K\u00EAnh \u0111\u0103ng k\u00FD"}</span>
+          </button>
+          <button
+            className={`segmented-item ${section === "watchlater" ? "active" : ""}`}
+            onClick={() => {
+              setSection("watchlater");
+              loadFeed("watchlater");
+            }}
+          >
+            <Clock size={13} />
+            <span>{"Xem sau"}</span>
+          </button>
+          <button
+            className={`segmented-item ${section === "history" ? "active" : ""}`}
+            onClick={() => {
+              setSection("history");
+              if (engine?.loggedIn) loadFeed("history");
+            }}
+          >
+            <History size={13} />
+            <span>{"L\u1ECBch s\u1EED"}</span>
+          </button>
+          <button
+            className={`segmented-item ${section === "downloads" ? "active" : ""}`}
+            onClick={() => {
+              setSection("downloads");
+              onRefreshYtDownloads();
+            }}
+          >
+            <Download size={13} />
+            <span>{`T\u1EA3i YT${activeDlCount > 0 ? ` (${activeDlCount})` : ""}`}</span>
+          </button>
+        </div>
+
+        {statusMsg && <span className="badge-success">{statusMsg}</span>}
+        {errMsg && <span className="badge-danger" style={{ maxWidth: 480, whiteSpace: "normal" }}>{errMsg}</span>}
+      </div>
+
+      {/* Downloads Section */}
+      {section === "downloads" ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+              {`L\u01B0u t\u1EA1i Videos\\VideoPlayerPro \u2022 ${engine?.hasFfmpeg ? "C\u00F3 FFmpeg (H\u1ED7 tr\u1EE3 gh\u00E9p 1080p/4K)" : "Ch\u1EBF \u0111\u1ED9 g\u1ECDn (MP4 tr\u1EF1c ti\u1EBFp & \u00E2m thanh M4A)"}`}
+            </span>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button className="icon-btn" onClick={onRefreshYtDownloads} title="L\u00E0m m\u1EDBi">
+                <RefreshCw size={14} />
+              </button>
+              <button
+                className="pill-btn"
+                style={{ height: 30 }}
+                onClick={async () => {
+                  await invoke("yt_clear_downloads").catch(() => {});
+                  onRefreshYtDownloads();
+                }}
+              >
+                {"D\u1ECDn t\u00E1c v\u1EE5 xong"}
+              </button>
+            </div>
+          </div>
+
+          {ytDownloads.length === 0 ? (
+            <div className="media-card" style={{ justifyContent: "center", padding: 30, color: "var(--text-secondary)", cursor: "default" }}>
+              {"Ch\u01B0a c\u00F3 t\u00E1c v\u1EE5 t\u1EA3i YouTube n\u00E0o."}
+            </div>
+          ) : (
+            ytDownloads.map((t) => (
+              <div key={t.id} className="media-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 8, cursor: "default" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontWeight: 600, fontSize: 13.5, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {t.title}
+                    </div>
+                    <div className={isPro ? "mono" : ""} style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
+                      {`${t.message}${t.speedText ? ` \u2022 ${t.speedText}` : ""}`}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    {t.status === "downloading" && (
+                      <button className="pill-btn danger" style={{ height: 29 }} onClick={() => invoke("yt_cancel_download", { taskId: t.id })}>
+                        <X size={13} />
+                        <span>{"H\u1EE7y"}</span>
+                      </button>
+                    )}
+                    {t.status === "completed" && t.outputPath && (
+                      <>
+                        <span className="badge-success">{"Xong"}</span>
+                        <button className="pill-btn active" style={{ height: 29 }} onClick={() => onPlayLocalPath(t.outputPath, t.title)}>
+                          <Play size={13} />
+                          <span>{"Ph\u00E1t"}</span>
+                        </button>
+                        <button className="icon-btn" style={{ width: 29, height: 29 }} onClick={() => invoke("fs_reveal_in_explorer", { path: t.outputPath }).catch(() => {})}>
+                          <ExternalLink size={13} />
+                        </button>
+                      </>
+                    )}
+                    {t.status === "failed" && <span className="badge-danger">{"L\u1ED7i"}</span>}
+                  </div>
+                </div>
+                <div style={{ width: "100%", height: 5, background: "rgba(148,163,184,0.22)", borderRadius: 99, overflow: "hidden" }}>
+                  <div style={{ width: `${Math.min(100, Math.max(t.status === "downloading" ? 4 : 0, t.percent))}%`, height: "100%", background: t.status === "completed" ? "#10B981" : t.status === "failed" ? "#EF4444" : "var(--accent)", transition: "width 0.2s ease" }} />
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      ) : (
+        /* Video Grid Section */
+        <div>
+          {section === "history" && !engine?.loggedIn && state.ytHistory.length > 0 && (
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>{"L\u1ECBch s\u1EED YouTube c\u1EE5c b\u1ED9 tr\u00EAn m\u00E1y"}</span>
+              <button
+                className="pill-btn danger"
+                style={{ height: 27, fontSize: 11.5 }}
+                onClick={() => {
+                  if (!window.confirm("X\u00F3a l\u1ECBch s\u1EED xem YouTube c\u1EE5c b\u1ED9?")) return;
+                  onPersistState({ ...state, ytHistory: [] });
+                }}
+              >
+                <Trash2 size={12} />
+                <span>{"X\u00F3a l\u1ECBch s\u1EED"}</span>
+              </button>
+            </div>
+          )}
+
+          {loadingList ? (
+            <div className="media-card" style={{ justifyContent: "center", padding: 36, color: "var(--text-secondary)", cursor: "default" }}>
+              {"\u0110ang t\u1EA3i danh s\u00E1ch video t\u1EEB YouTube..."}
+            </div>
+          ) : displayList.length === 0 ? (
+            <div className="media-card" style={{ justifyContent: "center", padding: 36, color: "var(--text-secondary)", cursor: "default" }}>
+              {engine?.installed
+                ? "Kh\u00F4ng c\u00F3 video n\u00E0o \u1EDF m\u1EE5c n\u00E0y. H\u00E3y t\u00ECm ki\u1EBFm ho\u1EB7c d\u00E1n link YouTube \u1EDF thanh tr\u00EAn."
+                : "B\u1EA5m 'T\u1EA3i yt-dlp.exe' \u1EDF tr\u00EAn \u0111\u1EC3 k\u00EDch ho\u1EA1t tab YouTube."}
+            </div>
+          ) : (
+            <div className="video-grid">
+              {displayList.map((v) => {
+                const isResolving = resolvingId === v.id;
+                const saved = state.positions[v.url];
+                const pct = saved && saved.durationSec > 10 ? Math.round((saved.positionSec / saved.durationSec) * 100) : 0;
+                return (
+                  <div
+                    key={`${v.id}_${v.url}`}
+                    className="folder-tile"
+                    style={{ opacity: isResolving ? 0.72 : 1 }}
+                    onClick={() => handlePlayCardUrl(v.url, v.id)}
+                  >
+                    <div className="thumb-box" style={{ width: "100%", aspectRatio: "16 / 9", borderRadius: 0 }}>
+                      <img
+                        src={v.thumbnail}
+                        alt=""
+                        className="thumb-img"
+                        loading="lazy"
+                        decoding="async"
+                        draggable={false}
+                      />
+                      {v.durationText && <span className="thumb-badge">{v.durationText}</span>}
+                      {isResolving && (
+                        <div
+                          style={{
+                            position: "absolute",
+                            inset: 0,
+                            background: "rgba(0,0,0,0.58)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            color: "#fff",
+                            fontSize: 12,
+                            fontWeight: 700
+                          }}
+                        >
+                          {"\u0110ang m\u1EDF..."}
+                        </div>
+                      )}
+                      {pct > 0 && (
+                        <div className="thumb-progress-track">
+                          <div className="thumb-progress-fill" style={{ width: `${pct}%` }} />
+                        </div>
+                      )}
+                    </div>
+
+                    <div style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 4 }}>
+                      <div
+                        style={{
+                          fontWeight: 600,
+                          fontSize: 13,
+                          lineHeight: 1.35,
+                          display: "-webkit-box",
+                          WebkitLineClamp: 2,
+                          WebkitBoxOrient: "vertical",
+                          overflow: "hidden"
+                        }}
+                      >
+                        {v.title}
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginTop: 2 }}>
+                        <div className={isPro ? "mono" : ""} style={{ fontSize: 11.5, color: "var(--text-secondary)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {[v.channel, formatViews(v.viewCount)].filter(Boolean).join(" \u2022 ") || "YouTube"}
+                        </div>
+                        <div style={{ display: "flex", gap: 4 }} onClick={(e) => e.stopPropagation()}>
+                          <button
+                            className="icon-btn"
+                            style={{ width: 26, height: 26 }}
+                            title="T\u1EA3i Video MP4"
+                            onClick={async () => {
+                              try {
+                                await onStartYtDownload(v.url, v.title, "video_1080");
+                                setSection("downloads");
+                                flashMsg("\u0110\u00E3 th\u00EAm v\u00E0o h\u00E0ng \u0111\u1EE3i t\u1EA3i YouTube");
+                              } catch (e) {
+                                setErrMsg(String(e));
+                              }
+                            }}
+                          >
+                            <Download size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

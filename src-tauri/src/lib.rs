@@ -4,6 +4,7 @@ mod player;
 mod stream;
 mod updater;
 mod vault;
+mod youtube;
 
 use library::file_ops::{
     copy_video_file, create_folder, delete_video_file, get_file_details, move_video_file,
@@ -11,7 +12,7 @@ use library::file_ops::{
 };
 use library::scanner::{
     load_library_cache as load_cached_library, load_persisted_state, save_persisted_state,
-    scan_local_videos, AppPersistedState, CloudAccount, LibraryScanResult,
+    scan_local_videos, AppPersistedState, CloudAccount, LibraryScanResult, YtVideoCard,
 };
 use network::cloud_ops::{
     browse_cloud_account, connect_smb_share, resolve_gdrive_public, start_gdrive_oauth, CloudEntry,
@@ -31,6 +32,8 @@ use stream::m3u::{
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State, WebviewWindow};
 use updater::ota::{OtaCheckResult, OtaDownloadStatus, OtaManager};
 use vault::manager::{VaultItemView, VaultManager, VaultOpProgress, VaultStatus};
+use youtube::auth as yt_auth;
+use youtube::yt_dlp::{YouTubeManager, YtDownloadTask, YtEngineStatus, YtResolvedVideo};
 
 fn extract_win32_wid(window: &WebviewWindow) -> Result<i64, String> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -519,6 +522,92 @@ fn vault_get_op_progress(vm: State<'_, VaultManager>) -> VaultOpProgress {
     vm.get_op_progress()
 }
 
+// --- YouTube Commands (yt-dlp + WebView2 Login + SponsorBlock) ---
+#[tauri::command]
+fn yt_get_engine_status(yt: State<'_, YouTubeManager>) -> YtEngineStatus {
+    yt.get_engine_status()
+}
+
+#[tauri::command]
+fn yt_install_or_update_engine(
+    yt: State<'_, YouTubeManager>,
+    mirror_index: u8,
+) -> Result<(), String> {
+    yt.install_or_update_engine(mirror_index)
+}
+
+#[tauri::command]
+fn yt_open_login_window(app: AppHandle) -> Result<(), String> {
+    yt_auth::open_login_window(&app)
+}
+
+#[tauri::command]
+fn yt_capture_login_cookies(app: AppHandle) -> Result<usize, String> {
+    yt_auth::capture_login_cookies(&app)
+}
+
+#[tauri::command]
+async fn yt_import_cookies_file() -> Result<Option<usize>, String> {
+    tauri::async_runtime::spawn_blocking(yt_auth::import_cookies_file)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn yt_logout(app: AppHandle) -> Result<(), String> {
+    yt_auth::logout(&app)
+}
+
+#[tauri::command]
+async fn yt_search(
+    yt: State<'_, YouTubeManager>,
+    query: String,
+) -> Result<Vec<YtVideoCard>, String> {
+    yt.search(query).await
+}
+
+#[tauri::command]
+async fn yt_fetch_feed(
+    yt: State<'_, YouTubeManager>,
+    feed_kind: String,
+) -> Result<Vec<YtVideoCard>, String> {
+    yt.fetch_feed(feed_kind).await
+}
+
+#[tauri::command]
+async fn yt_resolve_video(
+    yt: State<'_, YouTubeManager>,
+    url: String,
+) -> Result<YtResolvedVideo, String> {
+    yt.resolve_video(url).await
+}
+
+#[tauri::command]
+fn yt_start_download(
+    yt: State<'_, YouTubeManager>,
+    url: String,
+    title: String,
+    mode: String,
+    incognito: bool,
+) -> Result<String, String> {
+    yt.start_download(url, title, mode, incognito)
+}
+
+#[tauri::command]
+fn yt_list_downloads(yt: State<'_, YouTubeManager>) -> Vec<YtDownloadTask> {
+    yt.list_downloads()
+}
+
+#[tauri::command]
+fn yt_cancel_download(yt: State<'_, YouTubeManager>, task_id: String) {
+    yt.cancel_download(&task_id);
+}
+
+#[tauri::command]
+fn yt_clear_downloads(yt: State<'_, YouTubeManager>) {
+    yt.clear_downloads();
+}
+
 // --- Player Commands ---
 #[tauri::command]
 async fn mpv_play(
@@ -839,6 +928,7 @@ pub fn run() {
         .manage(cloud_mgr.clone())
         .manage(vault_mgr.clone())
         .manage(LanServerManager::default())
+        .manage(YouTubeManager::default())
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                 let list: Vec<String> = paths
@@ -935,6 +1025,19 @@ pub fn run() {
             vault_export_item,
             vault_delete_item,
             vault_get_op_progress,
+            yt_get_engine_status,
+            yt_install_or_update_engine,
+            yt_open_login_window,
+            yt_capture_login_cookies,
+            yt_import_cookies_file,
+            yt_logout,
+            yt_search,
+            yt_fetch_feed,
+            yt_resolve_video,
+            yt_start_download,
+            yt_list_downloads,
+            yt_cancel_download,
+            yt_clear_downloads,
             mpv_play,
             mpv_stop,
             mpv_toggle_pause,

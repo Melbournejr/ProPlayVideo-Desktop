@@ -61,6 +61,8 @@ pub struct PlaybackInitOptions {
     #[serde(default)]
     pub external_sub_path: Option<String>,
     #[serde(default)]
+    pub external_audio_url: Option<String>,
+    #[serde(default)]
     pub saturation: i32,
     #[serde(default)]
     pub contrast: i32,
@@ -105,6 +107,7 @@ impl Default for PlaybackInitOptions {
             speed: 1.0,
             audio_track_id: None,
             external_sub_path: None,
+            external_audio_url: None,
             saturation: 0,
             contrast: 0,
             brightness: 0,
@@ -501,6 +504,11 @@ impl PlayerController {
             } else {
                 let _ = mpv.set_string("start", "none");
             }
+            if let Some(ref aurl) = opts.external_audio_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                let _ = mpv.set_string("audio-files", aurl);
+            } else {
+                let _ = mpv.set_string("audio-files", "");
+            }
             mpv.command(&["loadfile", target, "replace"])?;
             let _ = mpv.set_flag("pause", false);
         }
@@ -569,6 +577,7 @@ impl PlayerController {
         if let Some(mpv) = &inner.mpv {
             let _ = mpv.command(&["stop"]);
             let _ = mpv.set_string("start", "none");
+            let _ = mpv.set_string("audio-files", "");
         }
         inner.active = false;
         inner.current_target.clear();
@@ -601,6 +610,7 @@ impl PlayerController {
         if let Some(mpv) = &inner.mpv {
             let _ = mpv.command(&["stop"]);
             let _ = mpv.set_string("start", "none");
+            let _ = mpv.set_string("audio-files", "");
         }
         inner.active = false;
         inner.current_target.clear();
@@ -982,7 +992,8 @@ impl PlayerController {
             }
         }
         if let Some(ref sub_path) = sub_to_apply {
-            if Path::new(sub_path).exists() {
+            let is_http_sub = sub_path.starts_with("http://") || sub_path.starts_with("https://");
+            if is_http_sub || Path::new(sub_path).exists() {
                 let vis = inner.sub_visible;
                 if let Some(mpv) = &inner.mpv {
                     let _ = mpv.command(&["sub-add", sub_path, "select"]);

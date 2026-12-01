@@ -8,6 +8,7 @@ import {
   Camera,
   Clock,
   Download,
+  FastForward,
   FlipHorizontal2,
   HelpCircle,
   Maximize,
@@ -37,13 +38,20 @@ import {
   PlayerSnapshot,
   ThemeEngineId,
   VideoBookmark,
-  VideoNerdStats
+  VideoNerdStats,
+  YtResolvedVideo
 } from "../types";
 import { formatSec, SeekBar } from "./SeekBar";
 
 interface PlayerViewProps {
   title: string;
   target: string;
+  storageKey?: string;
+  externalAudioUrl?: string | null;
+  externalSubUrl?: string | null;
+  ytSession?: YtResolvedVideo | null;
+  ytQuality?: number;
+  ytSponsorBlock?: boolean;
   playlist: DesktopVideoItem[];
   currentIndex: number;
   startSec: number;
@@ -57,6 +65,9 @@ interface PlayerViewProps {
   onProgressSave: (target: string, posSec: number, durSec: number) => void;
   onSwitchIndex: (newIndex: number) => void;
   onDownloadStream?: (url: string, title: string) => void;
+  onYtSwitchQuality?: (height: number, currentSec: number) => void;
+  onYtToggleSponsorBlock?: (enabled: boolean) => void;
+  onYtDownload?: (url: string, title: string, mode: string) => void;
   onBack: () => void;
 }
 
@@ -102,6 +113,12 @@ const SHORTCUT_LIST: Array<[string, string]> = [
 export const PlayerView: React.FC<PlayerViewProps> = ({
   title,
   target,
+  storageKey,
+  externalAudioUrl,
+  externalSubUrl,
+  ytSession,
+  ytQuality,
+  ytSponsorBlock = true,
   playlist,
   currentIndex,
   startSec,
@@ -115,6 +132,9 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   onProgressSave,
   onSwitchIndex,
   onDownloadStream,
+  onYtSwitchQuality,
+  onYtToggleSponsorBlock,
+  onYtDownload,
   onBack
 }) => {
   const [snap, setSnap] = useState<PlayerSnapshot | null>(null);
@@ -136,6 +156,8 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const latestSnapRef = useRef<PlayerSnapshot | null>(null);
   const openedAtRef = useRef<number>(Date.now());
   const pollInFlightRef = useRef(false);
+  const skippedSegsRef = useRef<Set<string>>(new Set());
+  const effectiveKey = storageKey || target;
 
   const globalPrefsRef = useRef(globalPrefs);
   globalPrefsRef.current = globalPrefs;
@@ -147,14 +169,14 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const hasPlaylist = playlist.length > 1 && currentIndex >= 0;
   const hasPrev = hasPlaylist && currentIndex > 0;
   const hasNext = hasPlaylist && currentIndex < playlist.length - 1;
-  const isHttpStream = /^https?:\/\//i.test(target);
+  const isHttpStream = /^https?:\/\//i.test(target) && !ytSession;
 
   const persistIfValid = (overridePos?: number) => {
     const s = latestSnapRef.current;
     if (!s || !s.active || !s.positionValid || s.durationSec <= 5) return;
     const pos = overridePos ?? s.positionSec;
     if (startSec > 2 && Date.now() - openedAtRef.current < 2500 && pos < 2) return;
-    onProgressSave(target, pos, s.durationSec);
+    onProgressSave(effectiveKey, pos, s.durationSec);
   };
 
   const switchWithSave = (nextIdx: number) => {
@@ -183,6 +205,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
 
   useEffect(() => {
     eofHandledRef.current = false;
+    skippedSegsRef.current.clear();
     openedAtRef.current = Date.now();
     latestSnapRef.current = null;
     setErrorMsg(null);
@@ -200,7 +223,8 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       aspectMode: gp.aspectMode,
       speed: vp.speed,
       audioTrackId: vp.audioTrackId,
-      externalSubPath: vp.externalSubPath,
+      externalSubPath: externalSubUrl || vp.externalSubPath,
+      externalAudioUrl: externalAudioUrl || null,
       saturation: vp.saturation,
       contrast: vp.contrast,
       brightness: vp.brightness,
@@ -219,7 +243,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       flashToast(`Ti\u1EBFp t\u1EE5c t\u1EEB ${formatSec(startSec)}`);
     }
     bumpHud();
-  }, [target, startSec]);
+  }, [target, externalAudioUrl, startSec]);
 
   useEffect(() => {
     const onUnload = () => persistIfValid();
@@ -264,13 +288,24 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         lastSavedTick.current += 1;
         if (s.active && s.positionValid && s.durationSec > 5 && lastSavedTick.current % 6 === 0) {
           if (!(startSec > 2 && Date.now() - openedAtRef.current < 2500 && s.positionSec < 2)) {
-            onProgressSave(target, s.positionSec, s.durationSec);
+            onProgressSave(effectiveKey, s.positionSec, s.durationSec);
+          }
+        }
+        if (ytSession && ytSponsorBlock && s.active && s.isPlaying && ytSession.sponsorSegments.length > 0) {
+          for (const seg of ytSession.sponsorSegments) {
+            const segId = `${seg.start.toFixed(1)}_${seg.end.toFixed(1)}`;
+            if (!skippedSegsRef.current.has(segId) && s.positionSec >= seg.start && s.positionSec < seg.end - 0.8) {
+              skippedSegsRef.current.add(segId);
+              invoke("mpv_seek_absolute", { sec: seg.end }).catch(() => {});
+              flashToast(`SponsorBlock: B\u1ECF qua ${seg.category} (${formatSec(seg.start)} \u2192 ${formatSec(seg.end)})`);
+              break;
+            }
           }
         }
         if (s.eofReached && !eofHandledRef.current) {
           eofHandledRef.current = true;
           if (s.durationSec > 5) {
-            onProgressSave(target, 0, s.durationSec);
+            onProgressSave(effectiveKey, 0, s.durationSec);
           }
           if (hasNext) {
             onSwitchIndex(currentIndex + 1);
@@ -296,14 +331,14 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     const clamped = Math.round(Math.min(4.0, Math.max(0.25, nextSpeed)) * 100) / 100;
     setSnap((prev) => (prev ? { ...prev, speed: clamped } : prev));
     invoke("mpv_set_speed", { speed: clamped });
-    onUpdatePerVideoPrefs(target, { speed: clamped });
+    onUpdatePerVideoPrefs(effectiveKey, { speed: clamped });
   };
 
   const applySubDelay = (nextSec: number) => {
     const clamped = Math.round(Math.min(30, Math.max(-30, nextSec)) * 100) / 100;
     setSnap((prev) => (prev ? { ...prev, subDelay: clamped } : prev));
     invoke("mpv_set_sub_delay", { delaySec: clamped });
-    onUpdatePerVideoPrefs(target, { subDelay: clamped });
+    onUpdatePerVideoPrefs(effectiveKey, { subDelay: clamped });
     flashToast(`\u0110\u1ED9 tr\u1EC5 ph\u1EE5 \u0111\u1EC1: ${clamped >= 0 ? "+" : ""}${clamped.toFixed(1)}s`);
   };
 
@@ -311,7 +346,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     const clamped = Math.round(Math.min(10, Math.max(-10, nextSec)) * 100) / 100;
     setSnap((prev) => (prev ? { ...prev, audioDelay: clamped } : prev));
     invoke("mpv_set_audio_delay", { delaySec: clamped });
-    onUpdatePerVideoPrefs(target, { audioDelay: clamped });
+    onUpdatePerVideoPrefs(effectiveKey, { audioDelay: clamped });
     flashToast(`\u0110\u1ED9 tr\u1EC5 \u00E2m thanh: ${clamped >= 0 ? "+" : ""}${clamped.toFixed(1)}s`);
   };
 
@@ -368,7 +403,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       patch.rotate !== undefined ||
       patch.sharpen !== undefined
     ) {
-      onUpdatePerVideoPrefs(target, {
+      onUpdatePerVideoPrefs(effectiveKey, {
         saturation,
         contrast,
         brightness,
@@ -407,7 +442,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       createdAtMs: Date.now()
     };
     const nextList = [...bookmarksRef.current, nextItem].sort((a, b) => a.timeSec - b.timeSec);
-    onUpdateBookmarks(target, nextList);
+    onUpdateBookmarks(effectiveKey, nextList);
     setBookmarkLabel("");
     flashToast(`\u0110\u00E3 \u0111\u00E1nh d\u1EA5u: ${lbl}`);
   };
@@ -699,6 +734,16 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               </div>
               {sleepRemainingSec > 0 && (
                 <span className="badge mono" style={{ fontSize: 10 }}>{`Ng\u1EE7 ${formatSec(sleepRemainingSec)}`}</span>
+              )}
+              {ytSession && ytQuality && (
+                <button
+                  className="pill-btn active"
+                  style={{ height: 24, padding: "0 8px", fontSize: 10.5 }}
+                  title="\u0110\u1ED5i ch\u1EA5t l\u01B0\u1EE3ng YouTube"
+                  onClick={() => setModal("tools")}
+                >
+                  {ytQuality >= 2160 ? "4K" : ytQuality >= 1440 ? "2K" : `${ytQuality}p`}
+                </button>
               )}
               {snap && snap.videoWidth > 0 && (
                 <span className="badge mono" style={{ fontSize: 10 }}>{`${snap.videoWidth}x${snap.videoHeight}`}</span>
@@ -1018,6 +1063,91 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             <button className="icon-btn" style={{ width: 28, height: 28 }} onClick={() => setModal("none")}><X size={14} /></button>
           </div>
 
+          {ytSession && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 10, paddingBottom: 8, borderBottom: "1px solid rgba(255,255,255,0.12)" }}>
+              <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, fontSize: 12 }}>
+                <span style={{ color: "var(--accent)", fontWeight: 700 }}>{"Ch\u1EA5t l\u01B0\u1EE3ng YT:"}</span>
+                {ytSession.qualities.map((q) => (
+                  <button
+                    key={q.height}
+                    className={`pill-btn ${ytQuality === q.height ? "active" : ""}`}
+                    style={{ height: 26, padding: "0 9px", fontSize: 11 }}
+                    onClick={() => {
+                      if (onYtSwitchQuality && ytQuality !== q.height) {
+                        onYtSwitchQuality(q.height, snap?.positionSec ?? 0);
+                        setModal("none");
+                        flashToast(`\u0110\u1ED5i ch\u1EA5t l\u01B0\u1EE3ng: ${q.label}`);
+                      }
+                    }}
+                  >
+                    {q.label}
+                  </button>
+                ))}
+              </div>
+
+              {ytSession.subtitles.length > 0 && (
+                <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, fontSize: 12 }}>
+                  <span>{"Ph\u1EE5 \u0111\u1EC1 YT:"}</span>
+                  {ytSession.subtitles.map((sub) => (
+                    <button
+                      key={sub.lang}
+                      className="pill-btn"
+                      style={{ height: 26, padding: "0 9px", fontSize: 11 }}
+                      onClick={async () => {
+                        await invoke("mpv_add_subtitle", { path: sub.url }).catch(() => {});
+                        onUpdateGlobalPrefs({ subVisible: true });
+                        flashToast(`Ph\u1EE5 \u0111\u1EC1: ${sub.label}`);
+                      }}
+                    >
+                      {sub.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {onYtToggleSponsorBlock && (
+                  <button
+                    className={`pill-btn ${ytSponsorBlock ? "active" : ""}`}
+                    style={{ height: 27, fontSize: 11 }}
+                    onClick={() => onYtToggleSponsorBlock(!ytSponsorBlock)}
+                  >
+                    <FastForward size={12} />
+                    <span>{`SponsorBlock (${ytSession.sponsorSegments.length}): ${ytSponsorBlock ? "B\u1EACT" : "T\u1EAET"}`}</span>
+                  </button>
+                )}
+                {onYtDownload && (
+                  <>
+                    <button
+                      className="pill-btn"
+                      style={{ height: 27, fontSize: 11 }}
+                      onClick={() => {
+                        onYtDownload(ytSession.webpageUrl, ytSession.title, "video_1080");
+                        setModal("none");
+                        flashToast("\u0110\u00E3 b\u1EAFt \u0111\u1EA7u t\u1EA3i Video YouTube");
+                      }}
+                    >
+                      <Download size={12} />
+                      <span>{"T\u1EA3i MP4"}</span>
+                    </button>
+                    <button
+                      className="pill-btn"
+                      style={{ height: 27, fontSize: 11 }}
+                      onClick={() => {
+                        onYtDownload(ytSession.webpageUrl, ytSession.title, "audio_m4a");
+                        setModal("none");
+                        flashToast("\u0110\u00E3 b\u1EAFt \u0111\u1EA7u t\u1EA3i Nh\u1EA1c M4A");
+                      }}
+                    >
+                      <Download size={12} />
+                      <span>{"T\u1EA3i M4A"}</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
             <button
               className="pill-btn"
@@ -1124,6 +1254,91 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             </div>
           </div>
 
+          {ytSession && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 10, paddingBottom: 8, borderBottom: "1px solid rgba(255,255,255,0.12)" }}>
+              <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, fontSize: 12 }}>
+                <span style={{ color: "var(--accent)", fontWeight: 700 }}>{"Ch\u1EA5t l\u01B0\u1EE3ng YT:"}</span>
+                {ytSession.qualities.map((q) => (
+                  <button
+                    key={q.height}
+                    className={`pill-btn ${ytQuality === q.height ? "active" : ""}`}
+                    style={{ height: 26, padding: "0 9px", fontSize: 11 }}
+                    onClick={() => {
+                      if (onYtSwitchQuality && ytQuality !== q.height) {
+                        onYtSwitchQuality(q.height, snap?.positionSec ?? 0);
+                        setModal("none");
+                        flashToast(`\u0110\u1ED5i ch\u1EA5t l\u01B0\u1EE3ng: ${q.label}`);
+                      }
+                    }}
+                  >
+                    {q.label}
+                  </button>
+                ))}
+              </div>
+
+              {ytSession.subtitles.length > 0 && (
+                <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, fontSize: 12 }}>
+                  <span>{"Ph\u1EE5 \u0111\u1EC1 YT:"}</span>
+                  {ytSession.subtitles.map((sub) => (
+                    <button
+                      key={sub.lang}
+                      className="pill-btn"
+                      style={{ height: 26, padding: "0 9px", fontSize: 11 }}
+                      onClick={async () => {
+                        await invoke("mpv_add_subtitle", { path: sub.url }).catch(() => {});
+                        onUpdateGlobalPrefs({ subVisible: true });
+                        flashToast(`Ph\u1EE5 \u0111\u1EC1: ${sub.label}`);
+                      }}
+                    >
+                      {sub.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {onYtToggleSponsorBlock && (
+                  <button
+                    className={`pill-btn ${ytSponsorBlock ? "active" : ""}`}
+                    style={{ height: 27, fontSize: 11 }}
+                    onClick={() => onYtToggleSponsorBlock(!ytSponsorBlock)}
+                  >
+                    <FastForward size={12} />
+                    <span>{`SponsorBlock (${ytSession.sponsorSegments.length}): ${ytSponsorBlock ? "B\u1EACT" : "T\u1EAET"}`}</span>
+                  </button>
+                )}
+                {onYtDownload && (
+                  <>
+                    <button
+                      className="pill-btn"
+                      style={{ height: 27, fontSize: 11 }}
+                      onClick={() => {
+                        onYtDownload(ytSession.webpageUrl, ytSession.title, "video_1080");
+                        setModal("none");
+                        flashToast("\u0110\u00E3 b\u1EAFt \u0111\u1EA7u t\u1EA3i Video YouTube");
+                      }}
+                    >
+                      <Download size={12} />
+                      <span>{"T\u1EA3i MP4"}</span>
+                    </button>
+                    <button
+                      className="pill-btn"
+                      style={{ height: 27, fontSize: 11 }}
+                      onClick={() => {
+                        onYtDownload(ytSession.webpageUrl, ytSession.title, "audio_m4a");
+                        setModal("none");
+                        flashToast("\u0110\u00E3 b\u1EAFt \u0111\u1EA7u t\u1EA3i Nh\u1EA1c M4A");
+                      }}
+                    >
+                      <Download size={12} />
+                      <span>{"T\u1EA3i M4A"}</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
             <button
               className={`pill-btn ${(snap?.subVisible ?? globalPrefs.subVisible) ? "active" : ""}`}
@@ -1147,7 +1362,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                 const subPath = await invoke<string | null>("pick_subtitle_file");
                 if (subPath) {
                   await invoke("mpv_add_subtitle", { path: subPath });
-                  onUpdatePerVideoPrefs(target, { externalSubPath: subPath });
+                  onUpdatePerVideoPrefs(effectiveKey, { externalSubPath: subPath });
                   onUpdateGlobalPrefs({ subVisible: true });
                   flashToast("\u0110\u00E3 n\u1EA1p & l\u01B0u ph\u1EE5 \u0111\u1EC1 ngo\u00E0i");
                 }
@@ -1186,7 +1401,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                   style={{ height: 28, fontSize: 11.5 }}
                   onClick={() => {
                     invoke("mpv_set_audio_track", { aid: tr.id });
-                    onUpdatePerVideoPrefs(target, { audioTrackId: tr.id });
+                    onUpdatePerVideoPrefs(effectiveKey, { audioTrackId: tr.id });
                     flashToast(`\u00C2m thanh: ${labelParts.join(" ")}`);
                   }}
                 >
@@ -1292,7 +1507,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                     style={{ width: 26, height: 26 }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      onUpdateBookmarks(target, bookmarks.filter((x) => x.id !== bm.id));
+                      onUpdateBookmarks(effectiveKey, bookmarks.filter((x) => x.id !== bm.id));
                     }}
                   >
                     <Trash2 size={12} />

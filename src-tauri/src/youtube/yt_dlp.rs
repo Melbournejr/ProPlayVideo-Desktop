@@ -1,0 +1,997 @@
+use crate::library::scanner::{app_data_dir, YtVideoCard};
+use crate::stream::downloader::download_dir;
+use crate::youtube::auth::{is_logged_in, yt_cookies_path};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtEngineStatus {
+    pub installed: bool,
+    pub version: String,
+    pub updating: bool,
+    pub percent: i32,
+    pub message: String,
+    pub logged_in: bool,
+    pub has_ffmpeg: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtQualityOption {
+    pub height: u32,
+    pub label: String,
+    pub video_url: String,
+    pub audio_url: Option<String>,
+    pub fps: u32,
+    pub ext: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtSubtitleTrack {
+    pub lang: String,
+    pub label: String,
+    pub url: String,
+    pub auto_generated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SponsorSegment {
+    pub category: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtResolvedVideo {
+    pub id: String,
+    pub title: String,
+    pub channel: String,
+    pub thumbnail: String,
+    pub duration_sec: f64,
+    pub webpage_url: String,
+    pub is_live: bool,
+    pub qualities: Vec<YtQualityOption>,
+    pub subtitles: Vec<YtSubtitleTrack>,
+    pub sponsor_segments: Vec<SponsorSegment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtDownloadTask {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub mode: String,
+    pub status: String, // downloading | completed | failed | cancelled
+    pub percent: f64,
+    pub speed_text: String,
+    pub message: String,
+    pub output_path: String,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct EngineProgressInner {
+    updating: bool,
+    percent: i32,
+    message: String,
+    cached_version: String,
+}
+
+#[derive(Clone, Default)]
+pub struct YouTubeManager {
+    engine: Arc<Mutex<EngineProgressInner>>,
+    downloads: Arc<Mutex<Vec<YtDownloadTask>>>,
+    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+pub fn yt_dlp_bin_path() -> PathBuf {
+    let dir = app_data_dir().join("bin");
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "windows")]
+    {
+        dir.join("yt-dlp.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        dir.join("yt-dlp")
+    }
+}
+
+fn new_hidden_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
+fn check_ffmpeg_available() -> bool {
+    let local_ff = app_data_dir().join("bin").join("ffmpeg.exe");
+    if local_ff.exists() {
+        return true;
+    }
+    new_hidden_command(Path::new("ffmpeg"))
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn apply_mirror(url: &str, mirror_index: u8) -> String {
+    match mirror_index {
+        1 => format!("https://gh-proxy.com/{url}"),
+        2 => format!("https://ghfast.top/{url}"),
+        _ => url.to_string(),
+    }
+}
+
+fn read_yt_dlp_version() -> String {
+    let bin = yt_dlp_bin_path();
+    if !bin.exists() {
+        return String::new();
+    }
+    new_hidden_command(&bin)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+pub fn extract_yt_video_id(input: &str) -> Option<String> {
+    let s = input.trim();
+    for marker in ["v=", "youtu.be/", "/shorts/", "/live/", "/embed/"] {
+        if let Some(pos) = s.find(marker) {
+            let rest = &s[pos + marker.len()..];
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if id.len() == 11 {
+                return Some(id);
+            }
+        }
+    }
+    if s.len() == 11 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Some(s.to_string());
+    }
+    None
+}
+
+async fn fetch_sponsor_segments(video_id: &str) -> Vec<SponsorSegment> {
+    if video_id.len() != 11 {
+        return Vec::new();
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .user_agent("VideoPlayerProDesktop/1.0")
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+
+    let url = format!(
+        "https://sponsor.ajay.app/api/skipSegments?videoID={video_id}&categories=%5B%22sponsor%22%2C%22intro%22%2C%22outro%22%2C%22selfpromo%22%2C%22interaction%22%5D"
+    );
+    let Ok(resp) = client.get(&url).send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+
+    let mut segs = Vec::new();
+    for item in arr {
+        let cat = item
+            .get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("sponsor")
+            .to_string();
+        if let Some(pair) = item.get("segment").and_then(|v| v.as_array()) {
+            if pair.len() == 2 {
+                if let (Some(st), Some(en)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                    if en > st + 1.0 {
+                        segs.push(SponsorSegment {
+                            category: cat,
+                            start: st,
+                            end: en,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    segs.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+    segs
+}
+
+fn format_duration_text(sec: f64) -> String {
+    if !sec.is_finite() || sec <= 0.0 {
+        return String::new();
+    }
+    let total = sec as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn parse_flat_entries(json_text: &str) -> Vec<YtVideoCard> {
+    let Ok(root) = serde_json::from_str::<Value>(json_text) else {
+        return Vec::new();
+    };
+    let entries = if let Some(arr) = root.get("entries").and_then(|v| v.as_array()) {
+        arr.clone()
+    } else if root.get("id").is_some() {
+        vec![root]
+    } else {
+        Vec::new()
+    };
+
+    let mut out = Vec::new();
+    for e in entries {
+        let id = e.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let title = e.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if id.is_empty() || title.is_empty() || title == "[Private video]" || title == "[Deleted video]" {
+            continue;
+        }
+        let raw_url = e
+            .get("url")
+            .or_else(|| e.get("webpage_url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+            raw_url.to_string()
+        } else {
+            format!("https://www.youtube.com/watch?v={id}")
+        };
+        if !url.contains("watch?v=") && !url.contains("youtu.be/") && !url.contains("/shorts/") && !url.contains("/live/") {
+            continue;
+        }
+        let channel = e
+            .get("channel")
+            .or_else(|| e.get("uploader"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let duration_sec = e.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let view_count = e.get("view_count").and_then(|v| v.as_u64()).unwrap_or(0);
+        let thumb = e
+            .get("thumbnails")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.last())
+            .and_then(|t| t.get("url"))
+            .and_then(|u| u.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| s.starts_with("http"))
+            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+
+        out.push(YtVideoCard {
+            id: id.to_string(),
+            title: title.to_string(),
+            channel,
+            url,
+            thumbnail: thumb,
+            duration_text: format_duration_text(duration_sec),
+            duration_sec,
+            view_count,
+        });
+    }
+    out
+}
+
+fn run_yt_dlp_json(args: &[&str], use_cookies: bool) -> Result<String, String> {
+    let bin = yt_dlp_bin_path();
+    if !bin.exists() {
+        return Err(
+            "Ch\u{01B0}a c\u{00E0}i b\u{1ED9} gi\u{1EA3}i m\u{00E3} yt-dlp. H\u{00E3}y b\u{1EA5}m n\u{00FA}t 'T\u{1EA3}i / C\u{1EAD}p nh\u{1EAD}t yt-dlp' \u{1EDF} g\u{00F3}c tr\u{00EA}n.".to_string(),
+        );
+    }
+
+    let cookies = yt_cookies_path();
+    let mut cmd = new_hidden_command(&bin);
+    cmd.args(["--no-warnings", "--encoding", "utf-8"]);
+    if use_cookies && cookies.exists() {
+        cmd.arg("--cookies").arg(&cookies);
+    }
+    cmd.args(args);
+
+    let out = cmd.output().map_err(|e| format!("Kh\u{00F4}ng ch\u{1EA1}y \u{0111}\u{01B0}\u{1EE3}c yt-dlp: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let short_err: String = stderr.lines().last().unwrap_or(&stderr).chars().take(260).collect();
+        return Err(if short_err.is_empty() {
+            "yt-dlp tr\u{1EA3} l\u{1ED7}i kh\u{00F4}ng x\u{00E1}c \u{0111}\u{1ECB}nh".to_string()
+        } else {
+            short_err
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn pick_subtitle_vtt(val: &Value) -> Option<String> {
+    let arr = val.as_array()?;
+    for fmt in arr {
+        let ext = fmt.get("ext").and_then(|v| v.as_str()).unwrap_or("");
+        let url = fmt.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if ext.eq_ignore_ascii_case("vtt") && url.starts_with("http") {
+            return Some(url.to_string());
+        }
+    }
+    None
+}
+
+fn parse_resolved_video(json_text: &str, sponsor_segments: Vec<SponsorSegment>) -> Result<YtResolvedVideo, String> {
+    let root: Value = serde_json::from_str(json_text)
+        .map_err(|e| format!("Kh\u{00F4}ng \u{0111}\u{1ECD}c \u{0111}\u{01B0}\u{1EE3}c th\u{00F4}ng tin video YouTube: {e}"))?;
+
+    let id = root.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let title = root
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("YouTube Video")
+        .to_string();
+    let channel = root
+        .get("channel")
+        .or_else(|| root.get("uploader"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let duration_sec = root.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let is_live = root.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false);
+    let webpage_url = root
+        .get("webpage_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={id}"));
+    let thumbnail = root
+        .get("thumbnail")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+
+    let mut best_audio_url: Option<String> = None;
+    let mut best_audio_score: f64 = -1.0;
+
+    // (height -> (score, YtQualityOption))
+    let mut video_only_map: BTreeMap<u32, (f64, YtQualityOption)> = BTreeMap::new();
+    let mut muxed_map: BTreeMap<u32, (f64, YtQualityOption)> = BTreeMap::new();
+
+    if let Some(formats) = root.get("formats").and_then(|v| v.as_array()) {
+        for f in formats {
+            let url = f.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if !url.starts_with("http") {
+                continue;
+            }
+            let ext = f.get("ext").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let protocol = f.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+            if ext == "mhtml" || protocol.contains("storyboard") {
+                continue;
+            }
+
+            let has_v = !vcodec.is_empty() && vcodec != "none";
+            let has_a = !acodec.is_empty() && acodec != "none";
+            let height = f.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let fps = f.get("fps").and_then(|v| v.as_f64()).unwrap_or(30.0).round() as u32;
+            let tbr = f.get("tbr").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let abr = f.get("abr").and_then(|v| v.as_f64()).unwrap_or(tbr);
+
+            if !has_v && has_a {
+                let mut score = abr;
+                if ext == "m4a" || acodec.contains("mp4a") {
+                    score += 40.0;
+                } else if acodec.contains("opus") {
+                    score += 25.0;
+                }
+                if protocol == "https" {
+                    score += 10.0;
+                }
+                if score > best_audio_score {
+                    best_audio_score = score;
+                    best_audio_url = Some(url.to_string());
+                }
+            } else if has_v && !has_a && height >= 240 && !is_live {
+                let mut score = tbr;
+                if protocol == "https" {
+                    score += 5000.0;
+                }
+                if vcodec.starts_with("avc1") || vcodec.starts_with("vp9") {
+                    score += 1500.0;
+                }
+                if fps >= 50 {
+                    score += 300.0;
+                }
+                let entry = YtQualityOption {
+                    height,
+                    label: if height >= 2160 {
+                        "4K (2160p)".to_string()
+                    } else if height >= 1440 {
+                        "2K (1440p)".to_string()
+                    } else {
+                        format!("{height}p")
+                    },
+                    video_url: url.to_string(),
+                    audio_url: None,
+                    fps,
+                    ext,
+                };
+                match video_only_map.get(&height) {
+                    Some((old_score, _)) if *old_score >= score => {}
+                    _ => {
+                        video_only_map.insert(height, (score, entry));
+                    }
+                }
+            } else if has_v && has_a {
+                let h_key = if height > 0 { height } else { 720 };
+                let score = tbr + if ext == "mp4" { 500.0 } else { 0.0 };
+                let entry = YtQualityOption {
+                    height: h_key,
+                    label: if is_live {
+                        format!("LIVE {h_key}p")
+                    } else {
+                        format!("{h_key}p")
+                    },
+                    video_url: url.to_string(),
+                    audio_url: None,
+                    fps,
+                    ext,
+                };
+                match muxed_map.get(&h_key) {
+                    Some((old_score, _)) if *old_score >= score => {}
+                    _ => {
+                        muxed_map.insert(h_key, (score, entry));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut qualities: Vec<YtQualityOption> = Vec::new();
+    if let Some(ref aurl) = best_audio_url {
+        for (_, (_, mut q)) in video_only_map.into_iter().rev() {
+            q.audio_url = Some(aurl.clone());
+            qualities.push(q);
+        }
+    }
+    for (h, (_, q)) in muxed_map.into_iter().rev() {
+        if !qualities.iter().any(|x| x.height == h) {
+            qualities.push(q);
+        }
+    }
+    qualities.sort_by(|a, b| b.height.cmp(&a.height));
+
+    if qualities.is_empty() {
+        if let Some(direct) = root
+            .get("url")
+            .or_else(|| root.get("manifest_url"))
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with("http"))
+        {
+            qualities.push(YtQualityOption {
+                height: 720,
+                label: if is_live { "LIVE Auto".to_string() } else { "Auto".to_string() },
+                video_url: direct.to_string(),
+                audio_url: None,
+                fps: 30,
+                ext: "mp4".to_string(),
+            });
+        }
+    }
+
+    if qualities.is_empty() {
+        return Err("Kh\u{00F4}ng t\u{00EC}m th\u{1EA5}y lu\u{1ED3}ng video kh\u{1EA3} d\u{1EE5}ng cho li\u{00EA}n k\u{1EBF}t n\u{00E0}y".to_string());
+    }
+
+    let mut subtitles: Vec<YtSubtitleTrack> = Vec::new();
+    let lang_specs = [
+        ("vi", "Ti\u{1EBF}ng Vi\u{1EC7}t"),
+        ("en", "English"),
+        ("en-orig", "English (Original)"),
+    ];
+    if let Some(subs_obj) = root.get("subtitles").and_then(|v| v.as_object()) {
+        for (code, lbl) in lang_specs {
+            if let Some(val) = subs_obj.get(code) {
+                if let Some(u) = pick_subtitle_vtt(val) {
+                    subtitles.push(YtSubtitleTrack {
+                        lang: code.to_string(),
+                        label: lbl.to_string(),
+                        url: u,
+                        auto_generated: false,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(auto_obj) = root.get("automatic_captions").and_then(|v| v.as_object()) {
+        for (code, lbl) in [("vi", "Ti\u{1EBF}ng Vi\u{1EC7}t (T\u{1EF1} \u{0111}\u{1ED9}ng)"), ("en", "English (Auto)")] {
+            if subtitles.iter().any(|s| s.lang == code) {
+                continue;
+            }
+            if let Some(val) = auto_obj.get(code) {
+                if let Some(u) = pick_subtitle_vtt(val) {
+                    subtitles.push(YtSubtitleTrack {
+                        lang: format!("{code}-auto"),
+                        label: lbl.to_string(),
+                        url: u,
+                        auto_generated: true,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(YtResolvedVideo {
+        id,
+        title,
+        channel,
+        thumbnail,
+        duration_sec,
+        webpage_url,
+        is_live,
+        qualities,
+        subtitles,
+        sponsor_segments,
+    })
+}
+
+fn parse_yt_dlp_progress_line(line: &str) -> Option<(f64, String)> {
+    if !line.contains("[download]") || !line.contains('%') {
+        return None;
+    }
+    let pct_pos = line.find('%')?;
+    let before = line[..pct_pos].trim_end();
+    let num_str = before.rsplit_whitespace().next()?;
+    let pct = num_str.parse::<f64>().ok()?;
+    let speed = if let Some(at_pos) = line.find(" at ") {
+        let rest = &line[at_pos + 4..];
+        rest.split_whitespace().next().unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+    Some((pct.clamp(0.0, 100.0), speed))
+}
+
+impl YouTubeManager {
+    pub fn get_engine_status(&self) -> YtEngineStatus {
+        let bin = yt_dlp_bin_path();
+        let installed = bin.exists();
+        let mut eng = self.engine.lock().unwrap();
+        if installed && eng.cached_version.is_empty() && !eng.updating {
+            eng.cached_version = read_yt_dlp_version();
+        }
+        if !installed {
+            eng.cached_version.clear();
+        }
+        YtEngineStatus {
+            installed,
+            version: eng.cached_version.clone(),
+            updating: eng.updating,
+            percent: eng.percent,
+            message: eng.message.clone(),
+            logged_in: is_logged_in(),
+            has_ffmpeg: check_ffmpeg_available(),
+        }
+    }
+
+    pub fn install_or_update_engine(&self, mirror_index: u8) -> Result<(), String> {
+        {
+            let mut eng = self.engine.lock().unwrap();
+            if eng.updating {
+                return Err("\u{0110}ang t\u{1EA3}i yt-dlp...".to_string());
+            }
+            eng.updating = true;
+            eng.percent = 0;
+            eng.message = "\u{0110}ang k\u{1EBF}t n\u{1ED1}i t\u{1EA3}i yt-dlp.exe...".to_string();
+        }
+
+        let mgr = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let res = mgr.run_download_yt_dlp(mirror_index).await;
+            let mut eng = mgr.engine.lock().unwrap();
+            eng.updating = false;
+            match res {
+                Ok(ver) => {
+                    eng.percent = 100;
+                    eng.cached_version = ver.clone();
+                    eng.message = format!("\u{0110}\u{00E3} s\u{1EB5}n s\u{00E0}ng yt-dlp {ver}");
+                }
+                Err(err) => {
+                    eng.message = format!("L\u{1ED7}i t\u{1EA3}i yt-dlp: {err}");
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn run_download_yt_dlp(&self, mirror_index: u8) -> Result<String, String> {
+        let raw_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+        let dl_url = apply_mirror(raw_url, mirror_index);
+        let client = reqwest::Client::builder()
+            .user_agent("VideoPlayerProDesktop/1.0")
+            .connect_timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        let resp = client.get(&dl_url).send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+
+        let total = resp.content_length().unwrap_or(0);
+        let target = yt_dlp_bin_path();
+        let part = PathBuf::from(format!("{}.part", target.to_string_lossy()));
+        let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        let mut stream = resp.bytes_stream();
+        let mut downloaded: u64 = 0;
+        let mut last_tick = Instant::now();
+
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| e.to_string())?;
+            file.write_all(&chunk).map_err(|e| e.to_string())?;
+            downloaded += chunk.len() as u64;
+
+            if last_tick.elapsed() >= Duration::from_millis(200) {
+                last_tick = Instant::now();
+                let pct = if total > 0 {
+                    ((downloaded * 100) / total).min(99) as i32
+                } else {
+                    50
+                };
+                if let Ok(mut eng) = self.engine.lock() {
+                    eng.percent = pct;
+                    eng.message = format!(
+                        "\u{0110}ang t\u{1EA3}i yt-dlp.exe: {:.1} MB{}",
+                        downloaded as f64 / (1024.0 * 1024.0),
+                        if total > 0 {
+                            format!(" / {:.1} MB", total as f64 / (1024.0 * 1024.0))
+                        } else {
+                            String::new()
+                        }
+                    );
+                }
+            }
+        }
+        file.flush().map_err(|e| e.to_string())?;
+        drop(file);
+
+        if target.exists() {
+            let _ = std::fs::remove_file(&target);
+        }
+        std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
+
+        let ver = tauri::async_runtime::spawn_blocking(read_yt_dlp_version)
+            .await
+            .unwrap_or_default();
+        Ok(ver)
+    }
+
+    pub async fn search(&self, query: String) -> Result<Vec<YtVideoCard>, String> {
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let use_cookies = is_logged_in();
+        tauri::async_runtime::spawn_blocking(move || {
+            let target = if q.starts_with("http://") || q.starts_with("https://") {
+                q
+            } else {
+                format!("ytsearch20:{q}")
+            };
+            let json = run_yt_dlp_json(
+                &["--flat-playlist", "--playlist-end", "30", "--dump-single-json", "--ignore-errors", &target],
+                use_cookies,
+            )
+            .or_else(|_| {
+                run_yt_dlp_json(
+                    &["--flat-playlist", "--playlist-end", "30", "--dump-single-json", "--ignore-errors", &target],
+                    false,
+                )
+            })?;
+            Ok(parse_flat_entries(&json))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    pub async fn fetch_feed(&self, feed_kind: String) -> Result<Vec<YtVideoCard>, String> {
+        let logged = is_logged_in();
+        if matches!(feed_kind.as_str(), "subs" | "history" | "watchlater") && !logged {
+            return Err(
+                "H\u{00E3}y \u{0111}\u{0103}ng nh\u{1EAD}p t\u{00E0}i kho\u{1EA3}n Google \u{0111}\u{1EC3} xem m\u{1EE5}c n\u{00E0}y.".to_string(),
+            );
+        }
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let target = match feed_kind.as_str() {
+                "home" => {
+                    if logged {
+                        ":ytrecommended".to_string()
+                    } else {
+                        "ytsearch18:4K HDR cinema music highlights".to_string()
+                    }
+                }
+                "subs" => "https://www.youtube.com/feed/subscriptions".to_string(),
+                "history" => "https://www.youtube.com/feed/history".to_string(),
+                "watchlater" => "https://www.youtube.com/playlist?list=WL".to_string(),
+                _ => "ytsearch18:4K HDR cinema".to_string(),
+            };
+
+            let json = run_yt_dlp_json(
+                &[
+                    "--flat-playlist",
+                    "--playlist-end",
+                    "30",
+                    "--dump-single-json",
+                    "--ignore-errors",
+                    &target,
+                ],
+                logged,
+            )?;
+            let items = parse_flat_entries(&json);
+            if items.is_empty() && feed_kind == "home" && logged {
+                // Fallback neu :ytrecommended tra rong
+                let fb = run_yt_dlp_json(
+                    &[
+                        "--flat-playlist",
+                        "--playlist-end",
+                        "24",
+                        "--dump-single-json",
+                        "--ignore-errors",
+                        "https://www.youtube.com/feed/subscriptions",
+                    ],
+                    true,
+                )?;
+                return Ok(parse_flat_entries(&fb));
+            }
+            Ok(items)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    pub async fn resolve_video(&self, url: String) -> Result<YtResolvedVideo, String> {
+        let clean = url.trim().to_string();
+        if clean.is_empty() {
+            return Err("Thi\u{1EBF}u \u{0111}\u{01B0}\u{1EDD}ng d\u{1EAB}n YouTube".to_string());
+        }
+        let vid_id = extract_yt_video_id(&clean).unwrap_or_default();
+        let use_cookies = is_logged_in();
+
+        let clean_for_dlp = clean.clone();
+        let dlp_fut = tauri::async_runtime::spawn_blocking(move || {
+            run_yt_dlp_json(&["-J", "--no-playlist", &clean_for_dlp], use_cookies).or_else(|e| {
+                if use_cookies {
+                    run_yt_dlp_json(&["-J", "--no-playlist", &clean_for_dlp], false)
+                } else {
+                    Err(e)
+                }
+            })
+        });
+        let sb_fut = fetch_sponsor_segments(&vid_id);
+
+        let (dlp_res, sponsor_segs) = tokio::join!(dlp_fut, sb_fut);
+        let json_text = dlp_res.map_err(|e| e.to_string())??;
+        parse_resolved_video(&json_text, sponsor_segs)
+    }
+
+    fn update_dl<F>(&self, id: &str, f: F)
+    where
+        F: FnOnce(&mut YtDownloadTask),
+    {
+        if let Ok(mut list) = self.downloads.lock() {
+            if let Some(t) = list.iter_mut().find(|x| x.id == id) {
+                f(t);
+            }
+        }
+    }
+
+    pub fn list_downloads(&self) -> Vec<YtDownloadTask> {
+        self.downloads.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+
+    pub fn cancel_download(&self, id: &str) {
+        if let Ok(map) = self.cancels.lock() {
+            if let Some(flag) = map.get(id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn clear_downloads(&self) {
+        if let Ok(mut list) = self.downloads.lock() {
+            list.retain(|t| t.status == "downloading");
+        }
+    }
+
+    pub fn start_download(
+        &self,
+        url: String,
+        title: String,
+        mode: String,
+        incognito: bool,
+    ) -> Result<String, String> {
+        let bin = yt_dlp_bin_path();
+        if !bin.exists() {
+            return Err("Ch\u{01B0}a c\u{00E0}i yt-dlp.exe".to_string());
+        }
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let task_id = format!("ytdl_{ts}");
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        let initial = YtDownloadTask {
+            id: task_id.clone(),
+            url: url.clone(),
+            title: if title.trim().is_empty() {
+                url.clone()
+            } else {
+                title.clone()
+            },
+            mode: mode.clone(),
+            status: "downloading".to_string(),
+            percent: 0.0,
+            speed_text: String::new(),
+            message: "\u{0110}ang kh\u{1EDF}i ch\u{1EA1}y yt-dlp...".to_string(),
+            output_path: String::new(),
+            error: None,
+        };
+
+        if let Ok(mut list) = self.downloads.lock() {
+            list.insert(0, initial);
+            if list.len() > 30 {
+                list.truncate(30);
+            }
+        }
+        if let Ok(mut map) = self.cancels.lock() {
+            map.insert(task_id.clone(), cancel_flag.clone());
+        }
+
+        let mgr = self.clone();
+        let id_clone = task_id.clone();
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let out_dir = download_dir();
+            let out_template = out_dir
+                .join("%(title).95B.%(ext)s")
+                .to_string_lossy()
+                .to_string();
+            let has_ff = check_ffmpeg_available();
+
+            let fmt_spec = match mode.as_str() {
+                "audio_m4a" => "bestaudio[ext=m4a]/bestaudio",
+                "video_1080" => {
+                    if has_ff {
+                        "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best"
+                    } else {
+                        "best[height<=1080][ext=mp4]/best[ext=mp4]/best"
+                    }
+                }
+                _ => {
+                    if has_ff {
+                        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+                    } else {
+                        "best[ext=mp4]/best"
+                    }
+                }
+            };
+
+            let mut cmd = new_hidden_command(&bin);
+            cmd.args([
+                "--no-playlist",
+                "--newline",
+                "--no-warnings",
+                "--encoding",
+                "utf-8",
+                "-f",
+                fmt_spec,
+                "-o",
+                &out_template,
+                "--print",
+                "after_move:FINAL_PATH:%(filepath)s",
+            ]);
+            if !incognito {
+                let cookies = yt_cookies_path();
+                if cookies.exists() {
+                    cmd.arg("--cookies").arg(&cookies);
+                }
+            }
+            cmd.arg(&url).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+            let spawn_res = cmd.spawn();
+            let mut child = match spawn_res {
+                Ok(c) => c,
+                Err(e) => {
+                    mgr.update_dl(&id_clone, |t| {
+                        t.status = "failed".to_string();
+                        t.message = format!("L\u{1ED7}i ch\u{1EA1}y yt-dlp: {e}");
+                        t.error = Some(e.to_string());
+                    });
+                    return;
+                }
+            };
+
+            let mut final_path = String::new();
+            if let Some(stdout) = child.stdout.take() {
+                let reader = BufReader::new(stdout);
+                for line_res in reader.lines() {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        let _ = child.kill();
+                        break;
+                    }
+                    let Ok(line) = line_res else {
+                        break;
+                    };
+                    if let Some(fp) = line.strip_prefix("FINAL_PATH:") {
+                        final_path = fp.trim().to_string();
+                    } else if let Some((pct, speed)) = parse_yt_dlp_progress_line(&line) {
+                        mgr.update_dl(&id_clone, |t| {
+                            t.percent = pct;
+                            t.speed_text = speed;
+                            t.message = format!("\u{0110}ang t\u{1EA3}i {pct:.1}%");
+                        });
+                    }
+                }
+            }
+
+            let status_ok = child.wait().map(|s| s.success()).unwrap_or(false);
+            let cancelled = cancel_flag.load(Ordering::Relaxed);
+
+            mgr.update_dl(&id_clone, |t| {
+                t.speed_text.clear();
+                if cancelled {
+                    t.status = "cancelled".to_string();
+                    t.message = "\u{0110}\u{00E3} h\u{1EE7}y t\u{1EA3}i".to_string();
+                } else if status_ok {
+                    t.status = "completed".to_string();
+                    t.percent = 100.0;
+                    t.output_path = final_path;
+                    t.message = "T\u{1EA3}i xong v\u{00E0}o Videos\\VideoPlayerPro".to_string();
+                } else {
+                    t.status = "failed".to_string();
+                    t.message = "T\u{1EA3}i th\u{1EA5}t b\u{1EA1}i (th\u{1EED} c\u{1EAD}p nh\u{1EAD}t yt-dlp ho\u{1EB7}c t\u{1EAF}t \u{1EA9}n danh)".to_string();
+                    t.error = Some("yt-dlp exited with error".to_string());
+                }
+            });
+
+            if let Ok(mut map) = mgr.cancels.lock() {
+                map.remove(&id_clone);
+            }
+        });
+
+        Ok(task_id)
+    }
+}

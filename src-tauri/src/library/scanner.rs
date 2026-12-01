@@ -243,6 +243,26 @@ pub struct VideoBookmark {
     pub created_at_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtVideoCard {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub channel: String,
+    pub url: String,
+    #[serde(default)]
+    pub thumbnail: String,
+    #[serde(default)]
+    pub duration_text: String,
+    #[serde(default)]
+    pub duration_sec: f64,
+    #[serde(default)]
+    pub view_count: u64,
+}
+
+fn default_yt_quality() -> u32 { 1080 }
+
 fn default_lan_port() -> u16 { 8080 }
 fn default_theme_engine() -> String { "liquid_glass".to_string() }
 fn default_sub_variant() -> String { "cinema_netflix".to_string() }
@@ -296,6 +316,14 @@ pub struct AppPersistedState {
     pub lan_server_port: u16,
     #[serde(default)]
     pub bookmarks: HashMap<String, Vec<VideoBookmark>>,
+    #[serde(default = "default_true")]
+    pub yt_sponsor_block: bool,
+    #[serde(default = "default_true")]
+    pub yt_incognito_download: bool,
+    #[serde(default = "default_yt_quality")]
+    pub yt_preferred_quality: u32,
+    #[serde(default)]
+    pub yt_history: Vec<YtVideoCard>,
 }
 
 impl AppPersistedState {
@@ -322,6 +350,10 @@ impl AppPersistedState {
             cloud_accounts: Vec::new(),
             lan_server_port: default_lan_port(),
             bookmarks: HashMap::new(),
+            yt_sponsor_block: true,
+            yt_incognito_download: true,
+            yt_preferred_quality: default_yt_quality(),
+            yt_history: Vec::new(),
         }
     }
 }
@@ -347,6 +379,7 @@ pub fn load_persisted_state() -> AppPersistedState {
             if parsed.video_view_mode.is_empty() { parsed.video_view_mode = default_view_mode(); }
             if parsed.ota_repo.is_empty() { parsed.ota_repo = default_ota_repo(); }
             if parsed.lan_server_port == 0 { parsed.lan_server_port = default_lan_port(); }
+            if parsed.yt_preferred_quality == 0 { parsed.yt_preferred_quality = default_yt_quality(); }
             if parsed.global_prefs.eq_bands.len() != 5 {
                 parsed.global_prefs.eq_bands = default_eq_bands();
             }
