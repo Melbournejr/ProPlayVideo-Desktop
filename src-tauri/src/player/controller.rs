@@ -509,10 +509,9 @@ impl PlayerController {
             } else {
                 let _ = mpv.set_string("start", "none");
             }
+            let _ = mpv.set_string("audio-files", "");
             if let Some(ref aurl) = opts.external_audio_url.as_deref().filter(|s| !s.trim().is_empty()) {
-                let _ = mpv.set_string("audio-files", aurl);
-            } else {
-                let _ = mpv.set_string("audio-files", "");
+                let _ = mpv.command(&["change-list", "audio-files", "append", aurl]);
             }
             let ua_str = opts.user_agent.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("libmpv");
             let _ = mpv.set_string("user-agent", ua_str);

@@ -84,6 +84,33 @@ pub struct YtDownloadTask {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct CandidateQuality {
+    height: u32,
+    label: String,
+    video_url: String,
+    audio_url: Option<String>,
+    video_headers: Vec<(String, String)>,
+    audio_headers: Vec<(String, String)>,
+    fps: u32,
+    ext: String,
+    is_hls: bool,
+}
+
+struct ParsedYtDlpCandidates {
+    id: String,
+    title: String,
+    channel: String,
+    thumbnail: String,
+    duration_sec: f64,
+    webpage_url: String,
+    is_live: bool,
+    https_dash: Vec<CandidateQuality>,
+    hls_streams: Vec<CandidateQuality>,
+    https_muxed: Vec<CandidateQuality>,
+    subtitles: Vec<YtSubtitleTrack>,
+}
+
 #[derive(Default)]
 struct EngineProgressInner {
     updating: bool,
@@ -409,405 +436,158 @@ fn format_quality_label(height: u32, is_live: bool) -> String {
     }
 }
 
-fn parse_innertube_player(root: &Value, video_id: &str, client_ua: &str) -> Option<YtResolvedVideo> {
-    let status = root
-        .get("playabilityStatus")
-        .and_then(|p| p.get("status"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("");
-    if status != "OK" {
-        return None;
-    }
-
-    let details = root.get("videoDetails")?;
-    let title = details
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("YouTube Video")
-        .to_string();
-    let channel = details
-        .get("author")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let duration_sec = details
-        .get("lengthSeconds")
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0);
-    let is_live = details
-        .get("isLive")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        || (details
-            .get("isLiveContent")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            && duration_sec <= 0.0);
-    let thumbnail = details
-        .get("thumbnail")
-        .and_then(|t| t.get("thumbnails"))
-        .and_then(|a| a.as_array())
-        .and_then(|arr| arr.last())
-        .and_then(|t| t.get("url"))
-        .and_then(|u| u.as_str())
-        .filter(|u| u.starts_with("http"))
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
-
-    let sd = root.get("streamingData")?;
-    let mut best_audio_url: Option<String> = None;
-    let mut best_audio_score: f64 = -1_000_000_000.0;
-    let mut video_only_map: BTreeMap<u32, (f64, YtQualityOption)> = BTreeMap::new();
-    let mut muxed_map: BTreeMap<u32, (f64, YtQualityOption)> = BTreeMap::new();
-
-    if let Some(adaptive) = sd.get("adaptiveFormats").and_then(|v| v.as_array()) {
-        for f in adaptive {
-            let Some(url) = f.get("url").and_then(|v| v.as_str()).filter(|u| u.starts_with("http")) else {
-                continue;
-            };
-            let mime = f
-                .get("mimeType")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let bitrate = f
-                .get("averageBitrate")
-                .or_else(|| f.get("bitrate"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-
-            if mime.starts_with("audio/") {
-                let mut score = bitrate / 1000.0;
-                if mime.contains("audio/mp4") || mime.contains("mp4a") {
-                    score += 40.0;
-                } else if mime.contains("opus") {
-                    score += 25.0;
-                }
-                if let Some(track) = f.get("audioTrack") {
-                    let is_def = track
-                        .get("audioIsDefault")
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(true);
-                    if !is_def {
-                        score -= 500_000.0;
-                    }
-                }
-                if score > best_audio_score {
-                    best_audio_score = score;
-                    best_audio_url = Some(url.to_string());
-                }
-            } else if mime.starts_with("video/") && !is_live {
-                let height = f.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                if height < 240 {
-                    continue;
-                }
-                let fps = f.get("fps").and_then(|v| v.as_f64()).unwrap_or(30.0).round() as u32;
-                let ext = if mime.contains("webm") {
-                    "webm".to_string()
-                } else {
-                    "mp4".to_string()
-                };
-                let mut score = bitrate / 1000.0;
-                if mime.contains("avc1") || mime.contains("vp9") {
-                    score += 1500.0;
-                }
-                if fps >= 50 {
-                    score += 300.0;
-                }
-                let entry = YtQualityOption {
-                    height,
-                    label: format_quality_label(height, false),
-                    video_url: url.to_string(),
-                    audio_url: None,
-                    user_agent: Some(client_ua.to_string()),
-                    fps,
-                    ext,
-                };
-                match video_only_map.get(&height) {
-                    Some((old_s, _)) if *old_s >= score => {}
-                    _ => {
-                        video_only_map.insert(height, (score, entry));
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(muxed) = sd.get("formats").and_then(|v| v.as_array()) {
-        for f in muxed {
-            let Some(url) = f.get("url").and_then(|v| v.as_str()).filter(|u| u.starts_with("http")) else {
-                continue;
-            };
-            let height = f.get("height").and_then(|v| v.as_u64()).unwrap_or(720) as u32;
-            let fps = f.get("fps").and_then(|v| v.as_f64()).unwrap_or(30.0).round() as u32;
-            let bitrate = f.get("bitrate").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let entry = YtQualityOption {
-                height,
-                label: format_quality_label(height, is_live),
-                video_url: url.to_string(),
-                audio_url: None,
-                user_agent: Some(client_ua.to_string()),
-                fps,
-                ext: "mp4".to_string(),
-            };
-            match muxed_map.get(&height) {
-                Some((old_s, _)) if *old_s >= bitrate => {}
-                _ => {
-                    muxed_map.insert(height, (bitrate, entry));
-                }
-            }
-        }
-    }
-
-    let mut qualities: Vec<YtQualityOption> = Vec::new();
-    if let Some(ref aurl) = best_audio_url {
-        for (_, (_, mut q)) in video_only_map.into_iter().rev() {
-            q.audio_url = Some(aurl.clone());
-            qualities.push(q);
-        }
-    }
-    for (h, (_, q)) in muxed_map.into_iter().rev() {
-        if !qualities.iter().any(|x| x.height == h) {
-            qualities.push(q);
-        }
-    }
-    qualities.sort_by(|a, b| b.height.cmp(&a.height));
-
-    if qualities.is_empty() {
-        if let Some(hls) = sd
-            .get("hlsManifestUrl")
-            .and_then(|v| v.as_str())
-            .filter(|u| u.starts_with("http"))
-        {
-            qualities.push(YtQualityOption {
-                height: 1080,
-                label: if is_live {
-                    "LIVE Auto".to_string()
-                } else {
-                    "Auto (HLS)".to_string()
-                },
-                video_url: hls.to_string(),
-                audio_url: None,
-                user_agent: Some(client_ua.to_string()),
-                fps: 30,
-                ext: "m3u8".to_string(),
-            });
-        }
-    }
-
-    if qualities.is_empty() {
-        return None;
-    }
-
-    let mut subtitles: Vec<YtSubtitleTrack> = Vec::new();
-    if let Some(tracks) = root
-        .get("captions")
-        .and_then(|c| c.get("playerCaptionsTracklistRenderer"))
-        .and_then(|r| r.get("captionTracks"))
-        .and_then(|t| t.as_array())
-    {
-        for tr in tracks {
-            let lang = tr.get("languageCode").and_then(|v| v.as_str()).unwrap_or("");
-            if !matches!(lang, "vi" | "en" | "en-US" | "en-GB") {
-                continue;
-            }
-            let Some(base) = tr.get("baseUrl").and_then(|v| v.as_str()).filter(|u| u.starts_with("http")) else {
-                continue;
-            };
-            let is_auto = tr.get("kind").and_then(|v| v.as_str()) == Some("asr");
-            let vtt_url = if base.contains("fmt=") {
-                base.to_string()
-            } else {
-                format!("{base}&fmt=vtt")
-            };
-            let lbl = tr
-                .get("name")
-                .map(extract_text_field)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| lang.to_uppercase());
-            subtitles.push(YtSubtitleTrack {
-                lang: if is_auto { format!("{lang}-auto") } else { lang.to_string() },
-                label: lbl,
-                url: vtt_url,
-                auto_generated: is_auto,
-            });
-        }
-    }
-
-    Some(YtResolvedVideo {
-        id: video_id.to_string(),
-        title,
-        channel,
-        thumbnail,
-        duration_sec,
-        webpage_url: format!("https://www.youtube.com/watch?v={video_id}"),
-        is_live,
-        qualities,
-        subtitles,
-        sponsor_segments: Vec::new(),
-    })
-}
-
-async fn probe_stream_bytes(client: &reqwest::Client, url: &str, ua: &str) -> bool {
-    let is_hls = url.contains(".m3u8") || url.contains("manifest/hls");
-    let mut req = client
-        .get(url)
-        .header("User-Agent", ua)
-        .timeout(Duration::from_secs(6));
-    if !is_hls {
-        req = req.header("Range", "bytes=0-16383");
-    }
-    let Ok(resp) = req.send().await else {
-        return false;
-    };
-    let code = resp.status().as_u16();
-    if code != 200 && code != 206 {
-        return false;
-    }
-    match resp.bytes().await {
-        Ok(b) if !b.is_empty() => {
-            if is_hls {
-                std::str::from_utf8(&b)
-                    .map(|s| s.contains("#EXTM3U"))
-                    .unwrap_or(false)
-            } else {
-                true
-            }
-        }
-        _ => false,
-    }
-}
-
-async fn innertube_resolve_player(
-    ipv4_client: &reqwest::Client,
-    video_id: &str,
-) -> Option<YtResolvedVideo> {
-    if video_id.len() != 11 {
-        return None;
-    }
-
-    let profiles = [
-        (
-            "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            "28",
-            "1.61.48",
-            serde_json::json!({
-                "context": {
-                    "client": {
-                        "clientName": "ANDROID_VR",
-                        "clientVersion": "1.61.48",
-                        "deviceMake": "Oculus",
-                        "deviceModel": "Quest 3",
-                        "androidSdkVersion": 32,
-                        "osName": "Android",
-                        "osVersion": "12L",
-                        "hl": "vi",
-                        "gl": "VN"
-                    }
-                },
-                "videoId": video_id,
-                "contentCheckOk": true,
-                "racyCheckOk": true
-            }),
-        ),
-        (
-            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-            "5",
-            "20.10.4",
-            serde_json::json!({
-                "context": {
-                    "client": {
-                        "clientName": "IOS",
-                        "clientVersion": "20.10.4",
-                        "deviceMake": "Apple",
-                        "deviceModel": "iPhone16,2",
-                        "osName": "iPhone",
-                        "osVersion": "18.3.2.22D82",
-                        "hl": "vi",
-                        "gl": "VN"
-                    }
-                },
-                "videoId": video_id,
-                "contentCheckOk": true,
-                "racyCheckOk": true
-            }),
-        ),
-    ];
-
-    for (ua, cname, cver, payload) in profiles {
-        let Ok(resp) = ipv4_client
-            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-            .header("User-Agent", ua)
-            .header("X-YouTube-Client-Name", cname)
-            .header("X-YouTube-Client-Version", cver)
-            .timeout(Duration::from_secs(8))
-            .json(&payload)
-            .send()
-            .await
-        else {
-            continue;
-        };
-        if !resp.status().is_success() {
+fn extract_first_hls_segment(text: &str) -> Option<String> {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
             continue;
         }
-        let Ok(root) = resp.json::<Value>().await else {
-            continue;
-        };
-        let Some(resolved) = parse_innertube_player(&root, video_id, ua) else {
-            continue;
-        };
-
-        let sample = resolved
-            .qualities
-            .iter()
-            .find(|q| q.height <= 1080)
-            .or_else(|| resolved.qualities.first());
-
-        if let Some(q) = sample {
-            if probe_stream_bytes(ipv4_client, &q.video_url, ua).await {
-                if let Some(ref aurl) = q.audio_url {
-                    if probe_stream_bytes(ipv4_client, aurl, ua).await {
-                        return Some(resolved);
-                    }
-                } else {
-                    return Some(resolved);
-                }
+        if line.starts_with("http://") || line.starts_with("https://") {
+            return Some(line.to_string());
+        }
+        if let Some(pos) = line.find("URI=\"http") {
+            let rest = &line[pos + 5..];
+            if let Some(end) = rest.find('"') {
+                return Some(rest[..end].to_string());
             }
         }
     }
     None
 }
 
-fn rewrite_urls_through_local_proxy(cm: &CloudManager, resolved: &mut YtResolvedVideo) {
-    if cm.get_port() == 0 {
-        return;
-    }
-    let default_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    let mut audio_map: HashMap<String, String> = HashMap::new();
-
-    for q in &mut resolved.qualities {
-        let ua = q
-            .user_agent
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(default_ua)
-            .to_string();
-
-        if !q.video_url.contains(".m3u8") && !q.video_url.contains("manifest/hls") {
-            q.video_url = cm.register_yt_stream(q.video_url.clone(), ua.clone(), None);
+async fn probe_url_detailed(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+    is_hls: bool,
+) -> Result<(), String> {
+    let mut req = client.get(url).timeout(Duration::from_secs(7));
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("range")
+            || k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("accept-encoding")
+        {
+            continue;
         }
-        if let Some(ref aurl) = q.audio_url {
-            if !aurl.contains(".m3u8") && !aurl.contains("manifest/hls") {
-                let proxied = audio_map
-                    .entry(aurl.clone())
-                    .or_insert_with(|| cm.register_yt_stream(aurl.clone(), ua.clone(), None))
-                    .clone();
-                q.audio_url = Some(proxied);
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if !is_hls {
+        req = req.header("Range", "bytes=0-16383");
+    }
+    let resp = req.send().await.map_err(|e| format!("Net: {e}"))?;
+    let code = resp.status().as_u16();
+    if code != 200 && code != 206 {
+        return Err(format!("HTTP {code}"));
+    }
+    let bytes = resp.bytes().await.map_err(|e| format!("Read: {e}"))?;
+    if bytes.is_empty() {
+        return Err("Empty body".to_string());
+    }
+    if is_hls {
+        let text = std::str::from_utf8(&bytes).map_err(|_| "Invalid UTF8 m3u8".to_string())?;
+        if !text.contains("#EXTM3U") {
+            return Err("Not EXTM3U".to_string());
+        }
+        if let Some(seg_url) = extract_first_hls_segment(text) {
+            let mut seg_req = client
+                .get(&seg_url)
+                .header("Range", "bytes=0-8191")
+                .timeout(Duration::from_secs(6));
+            for (k, v) in headers {
+                if k.eq_ignore_ascii_case("range")
+                    || k.eq_ignore_ascii_case("host")
+                    || k.eq_ignore_ascii_case("accept-encoding")
+                {
+                    continue;
+                }
+                seg_req = seg_req.header(k.as_str(), v.as_str());
+            }
+            let seg_resp = seg_req.send().await.map_err(|e| format!("SegNet: {e}"))?;
+            let sc = seg_resp.status().as_u16();
+            if sc != 200 && sc != 206 {
+                return Err(format!("HLS Seg HTTP {sc}"));
             }
         }
     }
+    Ok(())
+}
+
+async fn probe_candidate_quality(
+    client: &reqwest::Client,
+    cand: &CandidateQuality,
+) -> Result<(), String> {
+    let v_fut = probe_url_detailed(client, &cand.video_url, &cand.video_headers, cand.is_hls);
+    if let Some(ref aurl) = cand.audio_url {
+        let a_is_hls = aurl.contains(".m3u8") || aurl.contains("manifest/hls");
+        let a_fut = probe_url_detailed(client, aurl, &cand.audio_headers, a_is_hls);
+        let (v_res, a_res) = tokio::join!(v_fut, a_fut);
+        v_res.map_err(|e| format!("V:{e}"))?;
+        a_res.map_err(|e| format!("A:{e}"))?;
+        Ok(())
+    } else {
+        v_fut.await
+    }
+}
+
+fn proxy_candidates(cm: &CloudManager, list: Vec<CandidateQuality>) -> Vec<YtQualityOption> {
+    let mut audio_cache: HashMap<String, String> = HashMap::new();
+    list.into_iter()
+        .map(|c| {
+            let proxied_video = cm.register_yt_stream(c.video_url, c.video_headers.clone());
+            let proxied_audio = c.audio_url.map(|aurl| {
+                audio_cache
+                    .entry(aurl.clone())
+                    .or_insert_with(|| cm.register_yt_stream(aurl, c.audio_headers.clone()))
+                    .clone()
+            });
+            YtQualityOption {
+                height: c.height,
+                label: c.label,
+                video_url: proxied_video,
+                audio_url: proxied_audio,
+                user_agent: None,
+                fps: c.fps,
+                ext: c.ext,
+            }
+        })
+        .collect()
+}
+
+async fn select_working_qualities(
+    cm: &CloudManager,
+    https_dash: Vec<CandidateQuality>,
+    hls_streams: Vec<CandidateQuality>,
+    https_muxed: Vec<CandidateQuality>,
+) -> Result<Vec<YtQualityOption>, String> {
+    let mut probe_notes: Vec<String> = Vec::new();
+
+    for (name, bucket) in [
+        ("DASH", https_dash),
+        ("HLS", hls_streams),
+        ("Muxed", https_muxed),
+    ] {
+        if bucket.is_empty() {
+            continue;
+        }
+        let sample = bucket
+            .iter()
+            .find(|q| q.height <= 1080)
+            .or_else(|| bucket.first())
+            .unwrap();
+        match probe_candidate_quality(&cm.ipv4_client, sample).await {
+            Ok(()) => {
+                return Ok(proxy_candidates(cm, bucket));
+            }
+            Err(err) => {
+                probe_notes.push(format!("{name}({}p): {err}", sample.height));
+            }
+        }
+    }
+
+    Err(format!(
+        "T\u{1EA5}t c\u{1EA3} lu\u{1ED3}ng YouTube \u{0111}\u{1EC1}u b\u{1ECB} t\u{1EEB} ch\u{1ED1}i [{}]",
+        probe_notes.join(" | ")
+    ))
 }
 
 async fn fetch_sponsor_segments(video_id: &str) -> Vec<SponsorSegment> {
@@ -985,19 +765,40 @@ fn pick_subtitle_vtt(val: &Value) -> Option<String> {
     None
 }
 
-fn extract_ua(obj: &Value) -> Option<String> {
-    obj.get("http_headers")
-        .and_then(|h| h.get("User-Agent"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+fn extract_headers(obj: &Value, fallback: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Some(map) = obj.get("http_headers").and_then(|h| h.as_object()) {
+        for (k, v) in map {
+            if let Some(vs) = v.as_str() {
+                if !vs.trim().is_empty() {
+                    out.push((k.clone(), vs.to_string()));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out = fallback.to_vec();
+    }
+    if let Some(ck) = obj.get("cookies").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+            out.push(("Cookie".to_string(), ck.to_string()));
+        }
+    }
+    if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
+        out.push((
+            "User-Agent".to_string(),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                .to_string(),
+        ));
+    }
+    out
 }
 
-fn parse_resolved_video(json_text: &str, sponsor_segments: Vec<SponsorSegment>) -> Result<YtResolvedVideo, String> {
+fn parse_yt_dlp_candidates(json_text: &str) -> Result<ParsedYtDlpCandidates, String> {
     let root: Value = serde_json::from_str(json_text)
         .map_err(|e| format!("Kh\u{00F4}ng \u{0111}\u{1ECD}c \u{0111}\u{01B0}\u{1EE3}c th\u{00F4}ng tin video YouTube: {e}"))?;
 
-    let root_ua = extract_ua(&root);
+    let root_headers = extract_headers(&root, &[]);
     let id = root.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let title = root
         .get("title")
@@ -1023,11 +824,12 @@ fn parse_resolved_video(json_text: &str, sponsor_segments: Vec<SponsorSegment>) 
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
 
-    let mut best_audio_url: Option<String> = None;
-    let mut best_audio_score: f64 = -1.0;
+    let mut best_https_audio: Option<(f64, String, Vec<(String, String)>)> = None;
+    let mut best_hls_audio: Option<(f64, String, Vec<(String, String)>)> = None;
 
-    let mut video_only_map: BTreeMap<u32, (f64, YtQualityOption)> = BTreeMap::new();
-    let mut muxed_map: BTreeMap<u32, (f64, YtQualityOption)> = BTreeMap::new();
+    let mut https_dash_map: BTreeMap<u32, (f64, CandidateQuality)> = BTreeMap::new();
+    let mut hls_map: BTreeMap<u32, (f64, CandidateQuality)> = BTreeMap::new();
+    let mut https_muxed_map: BTreeMap<u32, (f64, CandidateQuality)> = BTreeMap::new();
 
     if let Some(formats) = root.get("formats").and_then(|v| v.as_array()) {
         for f in formats {
@@ -1038,18 +840,19 @@ fn parse_resolved_video(json_text: &str, sponsor_segments: Vec<SponsorSegment>) 
             let ext = f.get("ext").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
             let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
             let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
-            let protocol = f.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+            let protocol = f.get("protocol").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
             if ext == "mhtml" || protocol == "mhtml" || protocol.contains("storyboard") {
                 continue;
             }
 
+            let is_hls = protocol.contains("m3u8") || url.contains(".m3u8") || url.contains("manifest/hls");
             let has_v = !vcodec.is_empty() && vcodec != "none";
             let has_a = !acodec.is_empty() && acodec != "none";
             let height = f.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let fps = f.get("fps").and_then(|v| v.as_f64()).unwrap_or(30.0).round() as u32;
             let tbr = f.get("tbr").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let abr = f.get("abr").and_then(|v| v.as_f64()).unwrap_or(tbr);
-            let fmt_ua = extract_ua(f).or_else(|| root_ua.clone());
+            let fmt_headers = extract_headers(f, &root_headers);
 
             if !has_v && has_a {
                 let mut score = abr;
@@ -1058,100 +861,149 @@ fn parse_resolved_video(json_text: &str, sponsor_segments: Vec<SponsorSegment>) 
                 } else if acodec.contains("opus") {
                     score += 25.0;
                 }
-                if protocol == "https" {
-                    score += 500.0;
+                let slot = if is_hls {
+                    &mut best_hls_audio
+                } else {
+                    &mut best_https_audio
+                };
+                if slot.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
+                    *slot = Some((score, url.to_string(), fmt_headers));
                 }
-                if score > best_audio_score {
-                    best_audio_score = score;
-                    best_audio_url = Some(url.to_string());
+            } else if is_hls && has_v && height >= 240 {
+                let mut score = tbr + if has_a { 4000.0 } else { 0.0 };
+                if vcodec.starts_with("avc1") {
+                    score += 1000.0;
                 }
-            } else if has_v && !has_a && height >= 240 && !is_live {
+                if fps >= 50 {
+                    score += 200.0;
+                }
+                let entry = CandidateQuality {
+                    height,
+                    label: format_quality_label(height, is_live),
+                    video_url: url.to_string(),
+                    audio_url: None,
+                    video_headers: fmt_headers,
+                    audio_headers: Vec::new(),
+                    fps,
+                    ext: "m3u8".to_string(),
+                    is_hls: true,
+                };
+                match hls_map.get(&height) {
+                    Some((old_s, _)) if *old_s >= score => {}
+                    _ => {
+                        hls_map.insert(height, (score, entry));
+                    }
+                }
+            } else if !is_hls && has_v && !has_a && height >= 240 && !is_live {
                 let mut score = tbr;
-                if protocol == "https" {
-                    score += 5000.0;
-                }
                 if vcodec.starts_with("avc1") || vcodec.starts_with("vp9") {
                     score += 1500.0;
                 }
                 if fps >= 50 {
                     score += 300.0;
                 }
-                let entry = YtQualityOption {
+                let entry = CandidateQuality {
                     height,
                     label: format_quality_label(height, false),
                     video_url: url.to_string(),
                     audio_url: None,
-                    user_agent: fmt_ua,
+                    video_headers: fmt_headers,
+                    audio_headers: Vec::new(),
                     fps,
                     ext,
+                    is_hls: false,
                 };
-                match video_only_map.get(&height) {
-                    Some((old_score, _)) if *old_score >= score => {}
+                match https_dash_map.get(&height) {
+                    Some((old_s, _)) if *old_s >= score => {}
                     _ => {
-                        video_only_map.insert(height, (score, entry));
+                        https_dash_map.insert(height, (score, entry));
                     }
                 }
-            } else if has_v && has_a {
+            } else if !is_hls && has_v && has_a {
                 let h_key = if height > 0 { height } else { 720 };
-                let mut score = tbr + if ext == "mp4" { 500.0 } else { 0.0 };
-                if protocol == "https" {
-                    score += 1000.0;
-                }
-                let entry = YtQualityOption {
+                let score = tbr + if ext == "mp4" { 500.0 } else { 0.0 };
+                let entry = CandidateQuality {
                     height: h_key,
                     label: format_quality_label(h_key, is_live),
                     video_url: url.to_string(),
                     audio_url: None,
-                    user_agent: fmt_ua,
+                    video_headers: fmt_headers,
+                    audio_headers: Vec::new(),
                     fps,
                     ext,
+                    is_hls: false,
                 };
-                match muxed_map.get(&h_key) {
-                    Some((old_score, _)) if *old_score >= score => {}
+                match https_muxed_map.get(&h_key) {
+                    Some((old_s, _)) if *old_s >= score => {}
                     _ => {
-                        muxed_map.insert(h_key, (score, entry));
+                        https_muxed_map.insert(h_key, (score, entry));
                     }
                 }
             }
         }
     }
 
-    let mut qualities: Vec<YtQualityOption> = Vec::new();
-    if let Some(ref aurl) = best_audio_url {
-        for (_, (_, mut q)) in video_only_map.into_iter().rev() {
+    let mut https_dash: Vec<CandidateQuality> = Vec::new();
+    if let Some((_, ref aurl, ref ahdr)) = best_https_audio {
+        for (_, (_, mut q)) in https_dash_map.into_iter().rev() {
             q.audio_url = Some(aurl.clone());
-            qualities.push(q);
+            q.audio_headers = ahdr.clone();
+            https_dash.push(q);
         }
     }
-    for (h, (_, q)) in muxed_map.into_iter().rev() {
-        if !qualities.iter().any(|x| x.height == h) {
-            qualities.push(q);
-        }
-    }
-    qualities.sort_by(|a, b| b.height.cmp(&a.height));
 
-    if qualities.is_empty() {
+    // Doi voi HLS: neu la video-only HLS va co audio HLS thi ghep cung HLS audio; neu HLS da co san tieng (score >= 4000) thi de audio_url = None
+    let mut hls_streams: Vec<CandidateQuality> = Vec::new();
+    for (_, (sc, mut q)) in hls_map.into_iter().rev() {
+        let already_muxed = sc >= 4000.0;
+        if !already_muxed {
+            if let Some((_, ref aurl, ref ahdr)) = best_hls_audio {
+                q.audio_url = Some(aurl.clone());
+                q.audio_headers = ahdr.clone();
+            } else if let Some((_, ref aurl, ref ahdr)) = best_https_audio {
+                q.audio_url = Some(aurl.clone());
+                q.audio_headers = ahdr.clone();
+            }
+        }
+        hls_streams.push(q);
+    }
+
+    let mut https_muxed: Vec<CandidateQuality> = https_muxed_map
+        .into_iter()
+        .rev()
+        .map(|(_, (_, q))| q)
+        .collect();
+
+    if https_dash.is_empty() && hls_streams.is_empty() && https_muxed.is_empty() {
         if let Some(direct) = root
             .get("url")
             .or_else(|| root.get("manifest_url"))
             .and_then(|v| v.as_str())
             .filter(|u| u.starts_with("http") && !u.contains("storyboard"))
         {
-            qualities.push(YtQualityOption {
+            let is_hls = direct.contains(".m3u8") || direct.contains("manifest/hls");
+            let entry = CandidateQuality {
                 height: 720,
                 label: if is_live { "LIVE Auto".to_string() } else { "Auto".to_string() },
                 video_url: direct.to_string(),
                 audio_url: None,
-                user_agent: root_ua,
+                video_headers: root_headers,
+                audio_headers: Vec::new(),
                 fps: 30,
-                ext: "mp4".to_string(),
-            });
+                ext: if is_hls { "m3u8".to_string() } else { "mp4".to_string() },
+                is_hls,
+            };
+            if is_hls {
+                hls_streams.push(entry);
+            } else {
+                https_muxed.push(entry);
+            }
         }
     }
 
-    if qualities.is_empty() {
+    if https_dash.is_empty() && hls_streams.is_empty() && https_muxed.is_empty() {
         let hint = if resolve_js_runtime_arg().is_none() {
-            " (Thi\u{1EBF}u Deno JS runtime - h\u{00E3}y b\u{1EA5}m 'C\u{1EAD}p nh\u{1EAD}t yt-dlp' \u{0111}\u{1EC3} t\u{1EF1} c\u{00E0}i Deno)"
+            " (Thi\u{1EBF}u Deno JS runtime - h\u{00E3}y b\u{1EA5}m 'C\u{1EAD}p nh\u{1EAD}t yt-dlp')"
         } else {
             ""
         };
@@ -1198,7 +1050,7 @@ fn parse_resolved_video(json_text: &str, sponsor_segments: Vec<SponsorSegment>) 
         }
     }
 
-    Ok(YtResolvedVideo {
+    Ok(ParsedYtDlpCandidates {
         id,
         title,
         channel,
@@ -1206,9 +1058,10 @@ fn parse_resolved_video(json_text: &str, sponsor_segments: Vec<SponsorSegment>) 
         duration_sec,
         webpage_url,
         is_live,
-        qualities,
+        https_dash,
+        hls_streams,
+        https_muxed,
         subtitles,
-        sponsor_segments,
     })
 }
 
@@ -1555,13 +1408,13 @@ impl YouTubeManager {
         url: String,
         force_refresh: bool,
     ) -> Result<YtResolvedVideo, String> {
+        cm.clear_last_yt_error();
         let clean = url.trim().to_string();
         if clean.is_empty() {
             return Err("Thi\u{1EBF}u \u{0111}\u{01B0}\u{1EDD}ng d\u{1EAB}n YouTube".to_string());
         }
         let vid_id = extract_yt_video_id(&clean).unwrap_or_default();
 
-        // 1. Kiem tra cache RAM (2 gio) -> mo lai tuc thi 0ms
         if !force_refresh && !vid_id.is_empty() {
             if let Ok(cache) = self.resolve_cache.lock() {
                 if let Some((saved_at, cached_video)) = cache.get(&vid_id) {
@@ -1573,107 +1426,72 @@ impl YouTubeManager {
         }
 
         let use_cookies = is_logged_in();
-
-        // 2. Neu da dang nhap Google -> uu tien yt-dlp + TempCookieGuard + Deno (EJS) song song SponsorBlock
-        if use_cookies {
-            let clean_for_dlp = clean.clone();
-            let dlp_fut = tauri::async_runtime::spawn_blocking(move || {
-                let first = run_yt_dlp_json(
-                    &[
-                        "-J",
-                        "--skip-download",
-                        "--no-playlist",
-                        "--extractor-args",
-                        "youtube:player_client=web,tv,web_safari;skip=translated_subs",
-                        &clean_for_dlp,
-                    ],
-                    true,
-                );
-                match first {
-                    Ok(json_str) => match parse_resolved_video(&json_str, Vec::new()) {
-                        Ok(res) => Ok(res),
-                        Err(e1) => {
-                            let second = run_yt_dlp_json(
-                                &[
-                                    "-J",
-                                    "--skip-download",
-                                    "--no-playlist",
-                                    "--extractor-args",
-                                    "youtube:skip=translated_subs",
-                                    &clean_for_dlp,
-                                ],
-                                true,
-                            )?;
-                            parse_resolved_video(&second, Vec::new()).map_err(|_| e1)
-                        }
-                    },
-                    Err(e1) => Err(e1),
-                }
-            });
-            let sb_fut = fetch_sponsor_segments(&vid_id);
-            let (dlp_res, sponsor_segs) = tokio::join!(dlp_fut, sb_fut);
-
-            if let Ok(Ok(mut resolved)) = dlp_res {
-                resolved.sponsor_segments = sponsor_segs;
-                rewrite_urls_through_local_proxy(cm, &mut resolved);
-                if !resolved.is_live && !resolved.id.is_empty() {
-                    if let Ok(mut cache) = self.resolve_cache.lock() {
-                        if cache.len() > 80 {
-                            cache.clear();
-                        }
-                        cache.insert(resolved.id.clone(), (Instant::now(), resolved.clone()));
-                    }
-                }
-                return Ok(resolved);
-            } else if let Ok(Err(auth_err)) = dlp_res {
-                // Thu cuu bang InnerTube co xac thuc that truoc khi bao loi goc
-                if let Some(mut resolved) = innertube_resolve_player(&cm.ipv4_client, &vid_id).await {
-                    resolved.sponsor_segments = sponsor_segs;
-                    rewrite_urls_through_local_proxy(cm, &mut resolved);
-                    return Ok(resolved);
-                }
-                return Err(auth_err);
-            }
-        }
-
-        // 3. Che do khach: InnerTube co probe that -> fallback yt-dlp + Deno
-        let (it_res, sponsor_segs) = tokio::join!(
-            innertube_resolve_player(&cm.ipv4_client, &vid_id),
-            fetch_sponsor_segments(&vid_id)
-        );
-        if let Some(mut resolved) = it_res {
-            resolved.sponsor_segments = sponsor_segs;
-            rewrite_urls_through_local_proxy(cm, &mut resolved);
-            if !resolved.is_live && !resolved.id.is_empty() {
-                if let Ok(mut cache) = self.resolve_cache.lock() {
-                    if cache.len() > 80 {
-                        cache.clear();
-                    }
-                    cache.insert(resolved.id.clone(), (Instant::now(), resolved.clone()));
-                }
-            }
-            return Ok(resolved);
-        }
-
         let clean_for_dlp = clean.clone();
-        let json_text = tauri::async_runtime::spawn_blocking(move || {
-            run_yt_dlp_json(
+
+        let dlp_fut = tauri::async_runtime::spawn_blocking(move || {
+            let extractor = if use_cookies {
+                "youtube:player_client=tv,web_safari,web;skip=translated_subs"
+            } else {
+                "youtube:player_client=android_vr,tv_simply,web_safari,web;skip=translated_subs"
+            };
+            let first = run_yt_dlp_json(
                 &[
                     "-J",
                     "--skip-download",
                     "--no-playlist",
                     "--extractor-args",
-                    "youtube:skip=translated_subs",
+                    extractor,
                     &clean_for_dlp,
                 ],
-                false,
-            )
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+                use_cookies,
+            );
+            match first {
+                Ok(j) => match parse_yt_dlp_candidates(&j) {
+                    Ok(c) => Ok(c),
+                    Err(e1) => {
+                        let second = run_yt_dlp_json(
+                            &[
+                                "-J",
+                                "--skip-download",
+                                "--no-playlist",
+                                "--extractor-args",
+                                "youtube:skip=translated_subs",
+                                &clean_for_dlp,
+                            ],
+                            use_cookies,
+                        )?;
+                        parse_yt_dlp_candidates(&second).map_err(|_| e1)
+                    }
+                },
+                Err(e1) => Err(e1),
+            }
+        });
 
-        let mut resolved = parse_resolved_video(&json_text, sponsor_segs)?;
-        rewrite_urls_through_local_proxy(cm, &mut resolved);
+        let sb_fut = fetch_sponsor_segments(&vid_id);
+        let (dlp_res, sponsor_segs) = tokio::join!(dlp_fut, sb_fut);
+        let parsed = dlp_res.map_err(|e| e.to_string())??;
+
+        let qualities = select_working_qualities(
+            cm,
+            parsed.https_dash,
+            parsed.hls_streams,
+            parsed.https_muxed,
+        )
+        .await?;
+
+        let resolved = YtResolvedVideo {
+            id: parsed.id,
+            title: parsed.title,
+            channel: parsed.channel,
+            thumbnail: parsed.thumbnail,
+            duration_sec: parsed.duration_sec,
+            webpage_url: parsed.webpage_url,
+            is_live: parsed.is_live,
+            qualities,
+            subtitles: parsed.subtitles,
+            sponsor_segments: sponsor_segs,
+        };
+
         if !resolved.is_live && !resolved.id.is_empty() {
             if let Ok(mut cache) = self.resolve_cache.lock() {
                 if cache.len() > 80 {

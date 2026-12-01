@@ -598,6 +598,11 @@ async fn yt_resolve_video(
 }
 
 #[tauri::command]
+fn yt_get_last_proxy_error(cm: State<'_, CloudManager>) -> Option<String> {
+    cm.get_last_yt_error()
+}
+
+#[tauri::command]
 fn yt_start_download(
     yt: State<'_, YouTubeManager>,
     url: String,
@@ -1071,6 +1076,7 @@ pub fn run() {
             yt_search,
             yt_fetch_feed,
             yt_resolve_video,
+            yt_get_last_proxy_error,
             yt_start_download,
             yt_list_downloads,
             yt_cancel_download,

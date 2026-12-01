@@ -35,8 +35,7 @@ pub struct OAuthPollResult {
 #[derive(Debug, Clone)]
 pub struct ProxiedYtStream {
     pub url: String,
-    pub user_agent: String,
-    pub referer: Option<String>,
+    pub headers: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -54,6 +53,7 @@ pub struct CloudManager {
     pub thumb_sem: Arc<Semaphore>,
     yt_streams: Arc<Mutex<YtStreamRegistry>>,
     yt_seq: Arc<AtomicU64>,
+    last_yt_error: Arc<Mutex<Option<String>>>,
     pub ipv4_client: reqwest::Client,
 }
 
@@ -83,6 +83,7 @@ impl Default for CloudManager {
             thumb_sem: Arc::new(Semaphore::new(4)),
             yt_streams: Arc::new(Mutex::new(YtStreamRegistry::default())),
             yt_seq: Arc::new(AtomicU64::new(1)),
+            last_yt_error: Arc::new(Mutex::new(None)),
             ipv4_client,
         }
     }
@@ -133,12 +134,23 @@ impl CloudManager {
         self.port.load(Ordering::Relaxed)
     }
 
-    pub fn register_yt_stream(
-        &self,
-        url: String,
-        user_agent: String,
-        referer: Option<String>,
-    ) -> String {
+    pub fn clear_last_yt_error(&self) {
+        if let Ok(mut g) = self.last_yt_error.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn set_last_yt_error(&self, msg: String) {
+        if let Ok(mut g) = self.last_yt_error.lock() {
+            *g = Some(msg);
+        }
+    }
+
+    pub fn get_last_yt_error(&self) -> Option<String> {
+        self.last_yt_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn register_yt_stream(&self, url: String, headers: Vec<(String, String)>) -> String {
         let port = self.get_port();
         if port == 0 {
             return url;
@@ -146,16 +158,9 @@ impl CloudManager {
         let seq = self.yt_seq.fetch_add(1, Ordering::Relaxed);
         let id = format!("yt_{seq}");
         if let Ok(mut reg) = self.yt_streams.lock() {
-            reg.map.insert(
-                id.clone(),
-                ProxiedYtStream {
-                    url,
-                    user_agent,
-                    referer,
-                },
-            );
+            reg.map.insert(id.clone(), ProxiedYtStream { url, headers });
             reg.order.push_back(id.clone());
-            while reg.order.len() > 400 {
+            while reg.order.len() > 12_000 {
                 if let Some(old_id) = reg.order.pop_front() {
                     reg.map.remove(&old_id);
                 }
@@ -456,28 +461,114 @@ fn proxy_reqwest_response(resp: reqwest::Response) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn rewrite_uri_attr(cm: &CloudManager, line: &str, headers: &[(String, String)]) -> String {
+    let Some(start_key) = line.find("URI=\"") else {
+        return line.to_string();
+    };
+    let url_start = start_key + 5;
+    let rest = &line[url_start..];
+    let Some(rel_end) = rest.find('"') else {
+        return line.to_string();
+    };
+    let orig_url = &rest[..rel_end];
+    if !orig_url.starts_with("http://") && !orig_url.starts_with("https://") {
+        return line.to_string();
+    }
+    let proxied = cm.register_yt_stream(orig_url.to_string(), headers.to_vec());
+    format!("{}{}{}", &line[..url_start], proxied, &rest[rel_end..])
+}
+
+fn rewrite_m3u8_playlist(cm: &CloudManager, text: &str, headers: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(text.len() + 2048);
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if trimmed.contains("URI=\"http") {
+                out.push_str(&rewrite_uri_attr(cm, trimmed, headers));
+            } else {
+                out.push_str(trimmed);
+            }
+            out.push('\n');
+        } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let proxied = cm.register_yt_stream(trimmed.to_string(), headers.to_vec());
+            out.push_str(&proxied);
+            out.push('\n');
+        } else {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 async fn handle_yt_proxy(
     AxumState(state): AxumState<ProxyState>,
     AxumPath(stream_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
     let Some(entry) = state.cloud.get_yt_stream(&stream_id) else {
+        state
+            .cloud
+            .set_last_yt_error(format!("Local proxy: kh\u{00F4}ng t\u{00EC}m th\u{1EA5}y lu\u{1ED3}ng {stream_id}"));
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut req = state
-        .cloud
-        .ipv4_client
-        .get(&entry.url)
-        .header("User-Agent", &entry.user_agent);
-    if let Some(ref ref_url) = entry.referer {
-        req = req.header("Referer", ref_url);
+
+    let mut req = state.cloud.ipv4_client.get(&entry.url);
+    for (k, v) in &entry.headers {
+        if k.eq_ignore_ascii_case("range")
+            || k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("accept-encoding")
+        {
+            continue;
+        }
+        req = req.header(k.as_str(), v.as_str());
     }
     if let Some(r) = headers.get("range").and_then(|v| v.to_str().ok()) {
         req = req.header("Range", r);
     }
+
     match req.send().await {
-        Ok(resp) => proxy_reqwest_response(resp),
-        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+        Ok(resp) => {
+            if !resp.status().is_success() && resp.status().as_u16() != 206 {
+                state
+                    .cloud
+                    .set_last_yt_error(format!("YouTube stream t\u{1EEB} ch\u{1ED1}i: HTTP {}", resp.status().as_u16()));
+                return proxy_reqwest_response(resp);
+            }
+
+            let is_m3u8 = entry.url.contains(".m3u8")
+                || entry.url.contains("manifest/hls")
+                || resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|ct| ct.to_lowercase().contains("mpegurl"))
+                    .unwrap_or(false);
+
+            if is_m3u8 {
+                let text = resp.text().await.unwrap_or_default();
+                let rewritten = rewrite_m3u8_playlist(&state.cloud, &text, &entry.headers);
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header("Content-Type", "application/vnd.apple.mpegurl")
+                    .header("Cache-Control", "no-store")
+                    .body(Body::from(rewritten))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+
+            proxy_reqwest_response(resp)
+        }
+        Err(e) => {
+            state
+                .cloud
+                .set_last_yt_error(format!("L\u{1ED7}i k\u{1EBF}t n\u{1ED1}i proxy YouTube: {e}"));
+            StatusCode::BAD_GATEWAY.into_response()
+        }
     }
 }
 

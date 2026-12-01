@@ -307,8 +307,13 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
             }
           }
         }
-        if (s.active && s.idleActive && !s.positionValid && s.durationSec <= 0 && Date.now() - openedAtRef.current > 3000) {
-          setErrorMsg("Kh\u00F4ng th\u1EC3 ph\u00E1t lu\u1ED3ng video n\u00E0y (m\u00E1y ch\u1EE7 t\u1EEB ch\u1ED1i ho\u1EB7c li\u00EAn k\u1EBFt h\u1EBFt h\u1EA1n).");
+        if (s.active && s.idleActive && !s.positionValid && s.durationSec <= 0 && Date.now() - openedAtRef.current > 5000) {
+          const proxyErr = await invoke<string | null>("yt_get_last_proxy_error").catch(() => null);
+          setErrorMsg(
+            proxyErr
+              ? `Kh\u00F4ng th\u1EC3 ph\u00E1t lu\u1ED3ng video n\u00E0y (${proxyErr}).`
+              : "Kh\u00F4ng th\u1EC3 ph\u00E1t lu\u1ED3ng video n\u00E0y (m\u00E1y ch\u1EE7 t\u1EEB ch\u1ED1i ho\u1EB7c li\u00EAn k\u1EBFt h\u1EBFt h\u1EA1n)."
+          );
         }
         if (s.eofReached && !eofHandledRef.current) {
           eofHandledRef.current = true;
