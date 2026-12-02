@@ -235,13 +235,9 @@ pub fn open_web_player(
         return Ok(());
     }
 
-    let main_win = if let Some(win) = app.get_window("main") {
-        win
-    } else if let Some(wv) = app.get_webview_window("main") {
-        wv.as_window().clone()
-    } else {
-        return Err("Kh\u{00F4}ng t\u{00EC}m th\u{1EA5}y c\u{1EED}a s\u{1ED5} ch\u{00ED}nh".to_string());
-    };
+    let main_win = app
+        .get_window("main")
+        .ok_or_else(|| "Kh\u{00F4}ng t\u{00EC}m th\u{1EA5}y c\u{1EED}a s\u{1ED5} ch\u{00ED}nh".to_string())?;
 
     let init_script = format!(
         "window.__VPP_SB_ENABLED__ = {sb_flag}; try {{ localStorage.setItem('vpp_sb_enabled', '{sb_store}'); }} catch(_){{}}\n{YT_ENHANCER_INIT_JS}"
