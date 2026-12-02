@@ -42,6 +42,7 @@ import {
   YtResolvedVideo
 } from "../types";
 import { formatSec, SeekBar } from "./SeekBar";
+import { DownloadPopup } from "./DownloadPopup";
 
 interface PlayerViewProps {
   title: string;
@@ -156,6 +157,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const hideTimer = useRef<number | null>(null);
   const hudHoveredRef = useRef(false);
   const lastSavedTick = useRef(0);
+  const [showDownloadPopup, setShowDownloadPopup] = useState(false);
   const eofHandledRef = useRef(false);
   const latestSnapRef = useRef<PlayerSnapshot | null>(null);
   const openedAtRef = useRef<number>(Date.now());
@@ -1165,33 +1167,30 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                     <span>{`SponsorBlock (${ytSession.sponsorSegments.length}): ${ytSponsorBlock ? "B\u1EACT" : "T\u1EAET"}`}</span>
                   </button>
                 )}
-                {onYtDownload && (
-                  <>
-                    <button
-                      className="pill-btn"
-                      style={{ height: 27, fontSize: 11 }}
-                      onClick={() => {
-                        onYtDownload(ytSession.webpageUrl, ytSession.title, "video_1080");
-                        setModal("none");
-                        flashToast("\u0110\u00E3 b\u1EAFt \u0111\u1EA7u t\u1EA3i Video YouTube");
-                      }}
-                    >
-                      <Download size={12} />
-                      <span>{"T\u1EA3i MP4"}</span>
-                    </button>
-                    <button
-                      className="pill-btn"
-                      style={{ height: 27, fontSize: 11 }}
-                      onClick={() => {
-                        onYtDownload(ytSession.webpageUrl, ytSession.title, "audio_m4a");
-                        setModal("none");
-                        flashToast("\u0110\u00E3 b\u1EAFt \u0111\u1EA7u t\u1EA3i Nh\u1EA1c M4A");
-                      }}
-                    >
-                      <Download size={12} />
-                      <span>{"T\u1EA3i M4A"}</span>
-                    </button>
-                  </>
+                                {onYtDownload && (
+                  <button
+                    className="pill-btn"
+                    style={{ height: 27, fontSize: 11 }}
+                    onClick={() => {
+                      setShowDownloadPopup(true);
+                    }}
+                  >
+                    <Download size={12} />
+                    <span>{"Táº£i xuá»‘ng"}</span>
+                  </button>
+                )}
+                {showDownloadPopup && ytSession && (
+                  <DownloadPopup
+                    title={ytSession.title}
+                    onClose={() => setShowDownloadPopup(false)}
+                    onConfirm={(mode, outDir) => {
+                      const fullMode = outDir ? `${mode}|${outDir}` : mode;
+                      onYtDownload?.(ytSession.webpageUrl, ytSession.title, fullMode);
+                      setShowDownloadPopup(false);
+                      setModal("none");
+                      flashToast("ÄÃ£ báº¯t Ä‘áº§u táº£i");
+                    }}
+                  />
                 )}
               </div>
             </div>

@@ -1134,6 +1134,11 @@ fn parse_yt_dlp_progress_line(line: &str) -> Option<(f64, String)> {
 impl YouTubeManager {
     pub fn get_engine_status(&self) -> YtEngineStatus {
         let bin = yt_dlp_bin_path();
+        let (mode_clean, out_dir_override) = match mode.split_once('|') {
+            Some((m, d)) if !d.trim().is_empty() => (m.to_string(), Some(d.trim().to_string())),
+            _ => (mode.clone(), None),
+        };
+        let mode = mode_clean;
         let installed = bin.exists();
         let (need_ver, need_ff, updating, percent, message, cached_ver, cached_ff) = {
             let eng = self.engine.lock().unwrap();
@@ -1614,6 +1619,25 @@ impl YouTubeManager {
         }
     }
 
+#[tauri::command]
+pub fn yt_pick_folder() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Chon thu muc luu'; $d.ShowDialog() | Out-Null; $d.SelectedPath";
+    let out = std::process::Command::new("powershell")
+        .arg("-NoProfile")
+        .arg("-Command")
+        .arg(script)
+        .creation_flags(0x08000000)
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
     pub fn start_download(
         &self,
         url: String,
@@ -1664,28 +1688,59 @@ impl YouTubeManager {
         let id_clone = task_id.clone();
 
         tauri::async_runtime::spawn_blocking(move || {
-            let out_dir = download_dir();
+            let out_dir = out_dir_override
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(download_dir);
+            let _ = std::fs::create_dir_all(&out_dir);
             let out_template = out_dir
                 .join("%(title).95B.%(ext)s")
                 .to_string_lossy()
                 .to_string();
             let has_ff = check_ffmpeg_available();
 
-            let fmt_spec = match mode.as_str() {
-                "audio_m4a" => "bestaudio[ext=m4a]/bestaudio",
-                "video_1080" => {
-                    if has_ff {
-                        "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best"
-                    } else {
-                        "best[height<=1080][ext=mp4]/best[ext=mp4]/best"
-                    }
+            let mode_norm: &str = if mode.as_str() == "video_1080" { "video_1080_mp4" } else { mode.as_str() };
+            let is_audio = mode_norm.starts_with("audio_");
+            let audio_fmt = mode_norm.strip_prefix("audio_").unwrap_or("m4a");
+            let needs_ffmpeg_convert = is_audio && audio_fmt != "m4a";
+            if needs_ffmpeg_convert && !has_ff {
+                mgr.update_dl(&id_clone, |t| {
+                    t.status = "failed".to_string();
+                    t.message = "Can ffmpeg de chuyen sang MP3/WAV/FLAC/Opus".to_string();
+                    t.error = Some("ffmpeg missing".to_string());
+                });
+                return;
+            }
+            let mut extra_args: Vec<String> = Vec::new();
+            let fmt_spec: String = if is_audio {
+                if needs_ffmpeg_convert {
+                    extra_args.push("--extract-audio".to_string());
+                    extra_args.push("--audio-format".to_string());
+                    extra_args.push(audio_fmt.to_string());
+                    extra_args.push("--audio-quality".to_string());
+                    extra_args.push(if audio_fmt == "mp3" { "320K".to_string() } else { "0".to_string() });
+                    "bestaudio/bestaudio[ext=m4a]".to_string()
+                } else {
+                    "bestaudio[ext=m4a]/bestaudio".to_string()
                 }
-                _ => {
-                    if has_ff {
-                        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+            } else {
+                let rest = mode_norm.strip_prefix("video_").unwrap_or("best_mp4");
+                let mut parts = rest.split('_');
+                let res = parts.next().unwrap_or("best");
+                let vext = parts.next().unwrap_or("mp4");
+                let aext = if vext == "webm" { "webm" } else { "m4a" };
+                if has_ff {
+                    extra_args.push("--merge-output-format".to_string());
+                    extra_args.push(vext.to_string());
+                    if res == "best" {
+                        format!("bestvideo[ext={vext}]+bestaudio[ext={aext}]/best[ext={vext}]/best")
                     } else {
-                        "best[ext=mp4]/best"
+                        format!("bestvideo[height<={res}][ext={vext}]+bestaudio[ext={aext}]/best[height<={res}][ext={vext}]/best")
                     }
+                } else if res == "best" {
+                    "best[ext=mp4]/best".to_string()
+                } else {
+                    format!("best[height<={res}][ext={vext}]/best[ext={vext}]/best")
                 }
             };
 
@@ -1700,12 +1755,13 @@ impl YouTubeManager {
                 "--socket-timeout",
                 "20",
                 "-f",
-                fmt_spec,
+                fmt_spec.as_str(),
                 "-o",
                 &out_template,
                 "--print",
                 "after_move:FINAL_PATH:%(filepath)s",
             ]);
+            for a in &extra_args { cmd.arg(a); }
             if let Some(ref tmp_cookie) = cookie_guard.path {
                 cmd.arg("--cookies").arg(tmp_cookie);
             }
@@ -1759,7 +1815,7 @@ impl YouTubeManager {
                     t.status = "completed".to_string();
                     t.percent = 100.0;
                     t.output_path = final_path;
-                    t.message = "T\u{1EA3}i xong v\u{00E0}o Videos\\VideoPlayerPro".to_string();
+                    t.message = format!("T\u{1EA3}i xong v\u{00E0}o {}", out_dir.display());
                 } else {
                     t.status = "failed".to_string();
                     t.message = "T\u{1EA3}i th\u{1EA5}t b\u{1EA1}i (th\u{1EED} c\u{1EAD}p nh\u{1EAD}t yt-dlp ho\u{1EB7}c t\u{1EAF}t \u{1EA9}n danh)".to_string();

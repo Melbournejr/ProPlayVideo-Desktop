@@ -34,7 +34,7 @@ use updater::ota::{OtaCheckResult, OtaDownloadStatus, OtaManager};
 use vault::manager::{VaultItemView, VaultManager, VaultOpProgress, VaultStatus};
 use youtube::auth as yt_auth;
 use youtube::web_player as yt_web;
-use youtube::yt_dlp::{YouTubeManager, YtDownloadTask, YtEngineStatus, YtResolvedVideo};
+use youtube::yt_dlp::{yt_pick_folder, YouTubeManager, YtDownloadTask, YtEngineStatus, YtResolvedVideo};
 
 fn extract_win32_wid(window: &WebviewWindow) -> Result<i64, String> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1159,7 +1159,8 @@ pub fn run() {
             yt_fetch_feed,
             yt_resolve_video,
             yt_get_last_proxy_error,
-            yt_start_download,
+            yt_pick_folder,
+        yt_start_download,
             yt_list_downloads,
             yt_cancel_download,
             yt_clear_downloads,
