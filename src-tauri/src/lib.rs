@@ -1037,6 +1037,9 @@ pub fn run() {
                 }
             }
             tauri::WindowEvent::Resized(_) => {
+                if window.label() == "main" {
+                    let _ = window.app_handle().emit("main-window-resized", ());
+                }
                 if window.is_minimized().unwrap_or(false) {
                     let vm = window.state::<VaultManager>();
                     if vm.should_auto_lock_on_minimize() && vm.lock() {

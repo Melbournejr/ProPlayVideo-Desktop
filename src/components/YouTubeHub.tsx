@@ -192,16 +192,32 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
       }
     };
 
+    let followUpTimer: number | null = null;
+    const syncWithFollowUp = () => {
+      ensureOpenedOrSynced();
+      if (followUpTimer !== null) window.clearTimeout(followUpTimer);
+      followUpTimer = window.setTimeout(() => ensureOpenedOrSynced(), 80);
+    };
+
     const rafId = window.requestAnimationFrame(ensureOpenedOrSynced);
     const el = embedBoxRef.current;
     const ro = el ? new ResizeObserver(() => ensureOpenedOrSynced()) : null;
     if (el && ro) ro.observe(el);
-    window.addEventListener("resize", ensureOpenedOrSynced);
+    window.addEventListener("resize", syncWithFollowUp);
+
+    let unlistenWinResize: (() => void) | null = null;
+    listen("main-window-resized", () => syncWithFollowUp())
+      .then((fn) => {
+        unlistenWinResize = fn;
+      })
+      .catch(() => {});
 
     return () => {
       window.cancelAnimationFrame(rafId);
+      if (followUpTimer !== null) window.clearTimeout(followUpTimer);
       if (ro) ro.disconnect();
-      window.removeEventListener("resize", ensureOpenedOrSynced);
+      if (unlistenWinResize) unlistenWinResize();
+      window.removeEventListener("resize", syncWithFollowUp);
     };
   }, [embedSession, embedExpanded, state.ytSponsorBlock]);
 
@@ -365,9 +381,9 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
         style={{
           position: "fixed",
           top: 42,
-          left: embedExpanded ? 0 : 12,
-          right: embedExpanded ? 0 : 12,
-          bottom: embedExpanded ? 0 : 72,
+          left: embedExpanded ? 6 : 12,
+          right: embedExpanded ? 6 : 12,
+          bottom: embedExpanded ? 6 : 72,
           zIndex: 25,
           display: "flex",
           flexDirection: "column",

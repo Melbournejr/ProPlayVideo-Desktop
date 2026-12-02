@@ -1,3 +1,4 @@
+import { WindowResizeHandles } from "./components/WindowResizeHandles";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
@@ -77,7 +78,7 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, Error
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ErrorBoundary>
-      <App />
+      <><App /><WindowResizeHandles /></>
     </ErrorBoundary>
   </React.StrictMode>
 );
