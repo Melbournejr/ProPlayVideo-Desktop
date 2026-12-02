@@ -543,6 +543,12 @@ export const App: React.FC = () => {
   }, [hasActiveYtDownloads, activeTab, refreshYtDownloads]);
 
   useEffect(() => {
+    if (playerSession) {
+      invoke("yt_set_web_player_visible", { visible: false, pauseOnHide: true }).catch(() => {});
+    }
+  }, [playerSession]);
+
+  useEffect(() => {
     const syncMax = () => {
       invoke<boolean>("win_is_maximized").then(setIsMaximized).catch(() => {});
     };

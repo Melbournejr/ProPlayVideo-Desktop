@@ -544,10 +544,40 @@ fn yt_install_or_update_engine(
 async fn yt_open_web_player(
     app: AppHandle,
     url: String,
-    title: Option<String>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
     sponsor_block: Option<bool>,
 ) -> Result<(), String> {
-    yt_web::open_web_player(&app, url, title, sponsor_block.unwrap_or(true))
+    yt_web::open_web_player(&app, url, x, y, width, height, sponsor_block.unwrap_or(true))
+}
+
+#[tauri::command]
+async fn yt_resize_web_player(
+    app: AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    yt_web::resize_web_player(&app, x, y, width, height);
+    Ok(())
+}
+
+#[tauri::command]
+async fn yt_set_web_player_visible(
+    app: AppHandle,
+    visible: bool,
+    pause_on_hide: Option<bool>,
+) -> Result<(), String> {
+    yt_web::set_web_player_visible(&app, visible, pause_on_hide.unwrap_or(false));
+    Ok(())
+}
+
+#[tauri::command]
+async fn yt_get_web_player_url(app: AppHandle) -> Option<String> {
+    yt_web::get_web_player_url(&app)
 }
 
 #[tauri::command]
@@ -1095,6 +1125,9 @@ pub fn run() {
             yt_get_engine_status,
             yt_install_or_update_engine,
             yt_open_web_player,
+            yt_resize_web_player,
+            yt_set_web_player_visible,
+            yt_get_web_player_url,
             yt_close_web_player,
             yt_open_login_window,
             yt_close_login_window,

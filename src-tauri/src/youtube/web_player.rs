@@ -1,11 +1,11 @@
-use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::webview::WebviewBuilder;
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl};
 
 const YT_ENHANCER_INIT_JS: &str = r###"
 (function() {
   if (window.__VPP_YT_INIT__) return;
   window.__VPP_YT_INIT__ = true;
 
-  // 1. An toan bo quang cao banner / popup chong adblock bang CSS
   const injectStyle = () => {
     if (document.getElementById('vpp-yt-adblock-css')) return;
     const style = document.createElement('style');
@@ -61,7 +61,6 @@ const YT_ENHANCER_INIT_JS: &str = r###"
     } catch (_) {}
   };
 
-  // 2. Tu dong tat tieng, tua het va bam Bo qua quang cao trong khung video
   let adActive = false;
   let prevMuted = false;
   let prevRate = 1;
@@ -100,7 +99,6 @@ const YT_ENHANCER_INIT_JS: &str = r###"
         try { video.playbackRate = prevRate || 1; } catch (_) {}
       }
 
-      // Dong hop thoai canh bao adblock neu xuat hien
       const enforcement = document.querySelector('ytd-enforcement-message-view-model');
       if (enforcement) {
         const dlg = enforcement.closest('tp-yt-paper-dialog');
@@ -114,7 +112,6 @@ const YT_ENHANCER_INIT_JS: &str = r###"
     } catch (_) {}
   };
 
-  // 3. SponsorBlock tu dong tua qua doan tai tro / intro / outro
   let currentVidId = '';
   let segments = [];
   const skippedIds = new Set();
@@ -206,7 +203,10 @@ const YT_ENHANCER_INIT_JS: &str = r###"
 pub fn open_web_player(
     app: &AppHandle,
     url: String,
-    title: Option<String>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
     sponsor_block: bool,
 ) -> Result<(), String> {
     let clean_url = if url.trim().is_empty() {
@@ -217,44 +217,80 @@ pub fn open_web_player(
     let parsed = Url::parse(&clean_url)
         .map_err(|e| format!("Li\u{00EA}n k\u{1EBF}t YouTube kh\u{00F4}ng h\u{1EE3}p l\u{1EC7}: {e}"))?;
 
-    let win_title = title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|t| format!("{t} - Video Player Pro"))
-        .unwrap_or_else(|| "YouTube Pro - Video Player Pro".to_string());
-
+    let w = width.max(200.0);
+    let h = height.max(160.0);
     let sb_flag = if sponsor_block { "true" } else { "false" };
     let sb_store = if sponsor_block { "1" } else { "0" };
 
-    if let Some(existing) = app.get_webview_window("yt_player") {
+    if let Some(existing) = app.get_webview("yt_embed") {
+        let _ = existing.set_position(LogicalPosition::new(x, y));
+        let _ = existing.set_size(LogicalSize::new(w, h));
+        let _ = existing.show();
         let url_json = serde_json::to_string(&clean_url).map_err(|e| e.to_string())?;
         let nav_js = format!(
             "window.__VPP_SB_ENABLED__ = {sb_flag}; try {{ localStorage.setItem('vpp_sb_enabled', '{sb_store}'); }} catch(_){{}} window.location.assign({url_json});"
         );
         let _ = existing.eval(&nav_js);
-        let _ = existing.set_title(&win_title);
-        let _ = existing.unminimize();
         let _ = existing.set_focus();
         return Ok(());
     }
+
+    let main_win = if let Some(win) = app.get_window("main") {
+        win
+    } else if let Some(wv) = app.get_webview_window("main") {
+        wv.as_window().clone()
+    } else {
+        return Err("Kh\u{00F4}ng t\u{00EC}m th\u{1EA5}y c\u{1EED}a s\u{1ED5} ch\u{00ED}nh".to_string());
+    };
 
     let init_script = format!(
         "window.__VPP_SB_ENABLED__ = {sb_flag}; try {{ localStorage.setItem('vpp_sb_enabled', '{sb_store}'); }} catch(_){{}}\n{YT_ENHANCER_INIT_JS}"
     );
 
-    WebviewWindowBuilder::new(app, "yt_player", WebviewUrl::External(parsed))
-        .title(&win_title)
-        .inner_size(1240.0, 740.0)
-        .center()
-        .initialization_script(&init_script)
-        .build()
-        .map_err(|e| format!("Kh\u{00F4}ng m\u{1EDF} \u{0111}\u{01B0}\u{1EE3}c tr\u{00EC}nh ph\u00E1t YouTube WebView2: {e}"))?;
+    let builder = WebviewBuilder::new("yt_embed", WebviewUrl::External(parsed))
+        .initialization_script(&init_script);
 
+    let child = main_win
+        .add_child(builder, LogicalPosition::new(x, y), LogicalSize::new(w, h))
+        .map_err(|e| format!("Kh\u{00F4}ng nh\u{00FA}ng \u{0111}\u{01B0}\u{1EE3}c YouTube WebView2: {e}"))?;
+
+    let _ = child.set_focus();
     Ok(())
 }
 
+pub fn resize_web_player(app: &AppHandle, x: f64, y: f64, width: f64, height: f64) {
+    if let Some(wv) = app.get_webview("yt_embed") {
+        if width >= 40.0 && height >= 40.0 {
+            let _ = wv.set_position(LogicalPosition::new(x, y));
+            let _ = wv.set_size(LogicalSize::new(width, height));
+        }
+    }
+}
+
+pub fn set_web_player_visible(app: &AppHandle, visible: bool, pause_on_hide: bool) {
+    if let Some(wv) = app.get_webview("yt_embed") {
+        if visible {
+            let _ = wv.show();
+        } else {
+            if pause_on_hide {
+                let _ = wv.eval("document.querySelectorAll('video').forEach(v => v.pause());");
+            }
+            let _ = wv.hide();
+        }
+    }
+}
+
+pub fn get_web_player_url(app: &AppHandle) -> Option<String> {
+    app.get_webview("yt_embed")
+        .and_then(|wv| wv.url().ok())
+        .map(|u| u.to_string())
+}
+
 pub fn close_web_player(app: &AppHandle) {
+    if let Some(wv) = app.get_webview("yt_embed") {
+        let _ = wv.eval("document.querySelectorAll('video').forEach(v => v.pause());");
+        let _ = wv.close();
+    }
     if let Some(win) = app.get_webview_window("yt_player") {
         let _ = win.destroy();
     }

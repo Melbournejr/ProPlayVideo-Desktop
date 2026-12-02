@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
+  ArrowLeft,
   CheckCircle2,
   Clock,
   Download,
@@ -12,6 +13,8 @@ import {
   History,
   LogIn,
   LogOut,
+  Maximize,
+  Minimize2,
   Play,
   RefreshCw,
   Search,
@@ -45,11 +48,19 @@ interface YouTubeHubProps {
 type YtSection = "home" | "subs" | "history" | "watchlater" | "search" | "downloads";
 type YtPlayMode = "webview" | "mpv";
 
+interface EmbedSession {
+  url: string;
+  title: string;
+  seq: number;
+}
+
 let cachedEngineStatus: YtEngineStatus | null = null;
 let cachedSection: YtSection = "home";
 let cachedPlayMode: YtPlayMode = "webview";
 let cachedVideos: YtVideoCard[] = [];
 let cachedQuery = "";
+let cachedEmbedSession: EmbedSession | null = null;
+let lastOpenedEmbedSeq = 0;
 
 function formatViews(v: number): string {
   if (!v || v <= 0) return "";
@@ -80,6 +91,11 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
   const [loginWindowOpened, setLoginWindowOpened] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  const [embedSession, setEmbedSession] = useState<EmbedSession | null>(cachedEmbedSession);
+  const [embedExpanded, setEmbedExpanded] = useState(false);
+  const [switchingToPro, setSwitchingToPro] = useState(false);
+  const embedBoxRef = useRef<HTMLDivElement>(null);
   const reqSeqRef = useRef(0);
 
   const updateSection = (next: YtSection) => {
@@ -131,6 +147,64 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
     };
   }, [refreshEngine]);
 
+  // Ẩn khung nhúng chỉ khi rời tab YouTube (unmount), không gây nháy khi bấm mở rộng/thu gọn
+  useEffect(() => {
+    return () => {
+      if (cachedEmbedSession) {
+        invoke("yt_set_web_player_visible", { visible: false, pauseOnHide: false }).catch(() => {});
+      }
+    };
+  }, []);
+
+  // Đồng bộ vị trí và kích thước Child WebView theo khung giữ chỗ
+  useEffect(() => {
+    if (!embedSession) return;
+
+    const getBounds = () => {
+      const el = embedBoxRef.current;
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width < 80 || r.height < 80) return null;
+      return { x: r.left, y: r.top, width: r.width, height: r.height };
+    };
+
+    const ensureOpenedOrSynced = () => {
+      const b = getBounds();
+      if (!b) return;
+      if (lastOpenedEmbedSeq !== embedSession.seq) {
+        lastOpenedEmbedSeq = embedSession.seq;
+        invoke("yt_open_web_player", {
+          url: embedSession.url,
+          x: b.x,
+          y: b.y,
+          width: b.width,
+          height: b.height,
+          sponsorBlock: state.ytSponsorBlock
+        }).catch((e) => {
+          lastOpenedEmbedSeq = 0;
+          setErrMsg(String(e));
+          cachedEmbedSession = null;
+          setEmbedSession(null);
+        });
+      } else {
+        invoke("yt_resize_web_player", b).catch(() => {});
+        invoke("yt_set_web_player_visible", { visible: true, pauseOnHide: false }).catch(() => {});
+      }
+    };
+
+    const rafId = window.requestAnimationFrame(ensureOpenedOrSynced);
+    const el = embedBoxRef.current;
+    const ro = el ? new ResizeObserver(() => ensureOpenedOrSynced()) : null;
+    if (el && ro) ro.observe(el);
+    window.addEventListener("resize", ensureOpenedOrSynced);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      if (ro) ro.disconnect();
+      window.removeEventListener("resize", ensureOpenedOrSynced);
+    };
+  }, [embedSession, embedExpanded, state.ytSponsorBlock]);
+
   useEffect(() => {
     if (!engine?.updating) return;
     const id = window.setInterval(async () => {
@@ -165,18 +239,24 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
     }
   }, []);
 
-  const openInWebView = async (url: string, title?: string, card?: YtVideoCard) => {
+  const openInEmbeddedWebView = (url: string, title?: string, card?: YtVideoCard) => {
     setErrMsg(null);
-    try {
-      if (card) onRecordYtHistory(card);
-      await invoke("yt_open_web_player", {
-        url,
-        title: title || null,
-        sponsorBlock: state.ytSponsorBlock
-      });
-    } catch (e) {
-      setErrMsg(String(e));
-    }
+    if (card) onRecordYtHistory(card);
+    const next: EmbedSession = {
+      url,
+      title: title || "YouTube",
+      seq: Date.now()
+    };
+    cachedEmbedSession = next;
+    setEmbedSession(next);
+  };
+
+  const closeEmbeddedWebView = async () => {
+    cachedEmbedSession = null;
+    lastOpenedEmbedSeq = 0;
+    setEmbedExpanded(false);
+    setEmbedSession(null);
+    await invoke("yt_close_web_player").catch(() => {});
   };
 
   const openInProStudioMpv = async (url: string, cardId: string) => {
@@ -196,9 +276,34 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
     }
   };
 
+  const switchEmbeddedToProStudio = async () => {
+    if (!embedSession) return;
+    setSwitchingToPro(true);
+    try {
+      const liveUrl = (await invoke<string | null>("yt_get_web_player_url").catch(() => null)) || embedSession.url;
+      await closeEmbeddedWebView();
+      await openInProStudioMpv(liveUrl, "embed_pro");
+    } finally {
+      setSwitchingToPro(false);
+    }
+  };
+
+  const downloadFromEmbedded = async () => {
+    if (!embedSession) return;
+    try {
+      const liveUrl = (await invoke<string | null>("yt_get_web_player_url").catch(() => null)) || embedSession.url;
+      await onStartYtDownload(liveUrl, embedSession.title, "video_1080");
+      await closeEmbeddedWebView();
+      updateSection("downloads");
+      flashMsg("\u0110\u00E3 th\u00EAm v\u00E0o h\u00E0ng \u0111\u1EE3i t\u1EA3i YouTube");
+    } catch (e) {
+      setErrMsg(String(e));
+    }
+  };
+
   const handleCardPlay = async (v: YtVideoCard) => {
     if (playMode === "webview") {
-      await openInWebView(v.url, v.title, v);
+      openInEmbeddedWebView(v.url, v.title, v);
     } else {
       await openInProStudioMpv(v.url, v.id);
     }
@@ -216,7 +321,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
 
     if (isDirectVideo) {
       if (playMode === "webview") {
-        await openInWebView(q);
+        openInEmbeddedWebView(q, "YouTube");
       } else {
         await openInProStudioMpv(q, "direct");
       }
@@ -254,9 +359,119 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
     return videos;
   }, [section, engine?.loggedIn, state.ytHistory, videos]);
 
+  if (embedSession) {
+    return (
+      <div
+        style={{
+          position: "fixed",
+          top: 42,
+          left: embedExpanded ? 0 : 12,
+          right: embedExpanded ? 0 : 12,
+          bottom: embedExpanded ? 0 : 72,
+          zIndex: 25,
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+          background: "var(--bg-primary)"
+        }}
+      >
+        <div
+          className="media-card"
+          style={{
+            padding: "6px 10px",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 8,
+            borderRadius: embedExpanded ? 0 : 12,
+            cursor: "default",
+            flexShrink: 0
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+            <button
+              className="pill-btn"
+              style={{ height: 28, fontSize: 11.5 }}
+              onClick={closeEmbeddedWebView}
+            >
+              <ArrowLeft size={13} />
+              <span>{"Danh s\u00E1ch"}</span>
+            </button>
+            <Youtube size={16} color="#FF3B30" style={{ flexShrink: 0 }} />
+            <span
+              style={{
+                fontWeight: 600,
+                fontSize: 12.5,
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis"
+              }}
+            >
+              {embedSession.title}
+            </span>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <button
+              className="pill-btn"
+              style={{ height: 28, fontSize: 11.5 }}
+              disabled={switchingToPro}
+              title="Chuy\u1EC3n video \u0111ang xem sang Pro Studio (libmpv) \u0111\u1EC3 ch\u1EC9nh m\u00E0u/EQ/Ban \u0111\u00EAm"
+              onClick={switchEmbeddedToProStudio}
+            >
+              <Sparkles size={12} color="var(--accent)" />
+              <span>{switchingToPro ? "\u0110ang m\u1EDF..." : "Pro Studio"}</span>
+            </button>
+            <button
+              className="pill-btn"
+              style={{ height: 28, fontSize: 11.5 }}
+              title="T\u1EA3i video hi\u1EC7n t\u1EA1i v\u1EC1 m\u00E1y"
+              onClick={downloadFromEmbedded}
+            >
+              <Download size={12} />
+              <span>{"T\u1EA3i MP4"}</span>
+            </button>
+            <button
+              className={`icon-btn ${embedExpanded ? "active" : ""}`}
+              style={{ width: 28, height: 28 }}
+              title={embedExpanded ? "Hi\u1EC7n l\u1EA1i thanh Dock" : "M\u1EDF r\u1ED9ng tr\u00E0n khung"}
+              onClick={() => setEmbedExpanded((v) => !v)}
+            >
+              {embedExpanded ? <Minimize2 size={13} /> : <Maximize size={13} />}
+            </button>
+            <button
+              className="icon-btn danger"
+              style={{ width: 28, height: 28 }}
+              title="\u0110\u00F3ng tr\u00ECnh ph\u00E1t YouTube"
+              onClick={closeEmbeddedWebView}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+
+        <div
+          ref={embedBoxRef}
+          style={{
+            flex: 1,
+            width: "100%",
+            borderRadius: embedExpanded ? 0 : 12,
+            overflow: "hidden",
+            background: "#000",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            color: "rgba(255,255,255,0.65)",
+            fontSize: 12.5
+          }}
+        >
+          {"\u0110ang n\u1EA1p YouTube trong c\u1EEDa s\u1ED5 ch\u00EDnh..."}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div style={{ maxWidth: 1040, margin: "0 auto", display: "flex", flexDirection: "column", gap: 12 }}>
-      {/* Top Engine, Hybrid Mode & Google Account Bar */}
       <div className="media-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 10, cursor: "default" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -283,8 +498,8 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
             <button
               className="pill-btn active"
               style={{ height: 30, fontSize: 11.5 }}
-              title="M\u1EDF trang ch\u1EE7 YouTube tr\u1EF1c ti\u1EBFp trong tr\u00ECnh ph\u00E1t ch\u1EB7n qu\u1EA3ng c\u00E1o"
-              onClick={() => openInWebView("https://www.youtube.com/", "YouTube")}
+              title="M\u1EDF trang ch\u1EE7 YouTube nh\u00FAng tr\u1EF1c ti\u1EBFp trong c\u1EEDa s\u1ED5 ch\u00EDnh"
+              onClick={() => openInEmbeddedWebView("https://www.youtube.com/", "YouTube")}
             >
               <ExternalLink size={12} />
               <span>{"M\u1EDF YouTube"}</span>
@@ -452,7 +667,6 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           </div>
         </div>
 
-        {/* Hybrid Playback Mode Switcher */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, paddingTop: 6, borderTop: "1px solid var(--card-border)" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <span style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 600 }}>{"Ch\u1EBF \u0111\u1ED9 ph\u00E1t m\u1EB7c \u0111\u1ECBnh:"}</span>
@@ -462,7 +676,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
               onClick={() => updatePlayMode("webview")}
             >
               <Play size={12} />
-              <span>{"T\u1EE9c th\u00EC (WebView2 \u2022 4K HDR)"}</span>
+              <span>{"Nh\u00FAng trong app (T\u1EE9c th\u00EC \u2022 4K HDR)"}</span>
             </button>
             <button
               className={`pill-btn ${playMode === "mpv" ? "active" : ""}`}
@@ -474,7 +688,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
             </button>
           </div>
           <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-            {"M\u1EB9o: B\u1EA5m icon \u2728 tr\u00EAn m\u1ED7i th\u1EBB video \u0111\u1EC3 m\u1EDF nhanh b\u1EB1ng Pro Studio (libmpv)"}
+            {"M\u1EB9o: B\u1EA5m icon \u2728 tr\u00EAn th\u1EBB video \u0111\u1EC3 m\u1EDF nhanh b\u1EB1ng Pro Studio (libmpv)"}
           </span>
         </div>
 
@@ -484,7 +698,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
               <span style={{ color: "var(--text-secondary)" }}>
                 {engine.updating
                   ? engine.message
-                  : "Ch\u1EBF \u0111\u1ED9 T\u1EE9c th\u00EC (WebView2) ch\u1EA1y ngay kh\u00F4ng c\u1EA7n t\u1EA3i g\u00EC. T\u1EA3i yt-dlp + Deno n\u1EBFu mu\u1ED1n d\u00F9ng Pro Studio (libmpv) ho\u1EB7c T\u1EA3i video v\u1EC1 m\u00E1y."}
+                  : "Ch\u1EBF \u0111\u1ED9 Nh\u00FAng trong app ch\u1EA1y ngay kh\u00F4ng c\u1EA7n t\u1EA3i g\u00EC. T\u1EA3i yt-dlp + Deno n\u1EBFu mu\u1ED1n d\u00F9ng Pro Studio (libmpv) ho\u1EB7c T\u1EA3i video v\u1EC1 m\u00E1y."}
               </span>
               <div style={{ display: "flex", gap: 5 }}>
                 {["GitHub", "CDN 1", "CDN 2"].map((lbl, idx) => (
@@ -507,7 +721,6 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           </div>
         )}
 
-        {/* Search / Paste YouTube Link Bar */}
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <div style={{ position: "relative", flex: 1, minWidth: 240 }}>
             <Search size={14} style={{ position: "absolute", left: 11, top: "50%", transform: "translateY(-50%)", color: "var(--text-secondary)" }} />
@@ -537,7 +750,6 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
         </div>
       </div>
 
-      {/* Sub-navigation Pills */}
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         <div className="segmented-bar">
           <button
@@ -596,7 +808,6 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
         {errMsg && <span className="badge-danger" style={{ maxWidth: 500, whiteSpace: "normal" }}>{errMsg}</span>}
       </div>
 
-      {/* Downloads Section */}
       {section === "downloads" ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
