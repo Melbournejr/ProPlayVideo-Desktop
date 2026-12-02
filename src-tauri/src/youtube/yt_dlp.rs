@@ -1576,7 +1576,7 @@ impl YouTubeManager {
 
         if !resolved.is_live && !resolved.id.is_empty() {
             if let Ok(mut cache) = self.resolve_cache.lock() {
-                if cache.len() > 80 {
+                if cache.len() > 20 {
                     cache.clear();
                 }
                 cache.insert(resolved.id.clone(), (Instant::now(), resolved.clone()));

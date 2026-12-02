@@ -162,7 +162,7 @@ impl CloudManager {
         if let Ok(mut reg) = self.yt_streams.lock() {
             reg.map.insert(id.clone(), ProxiedYtStream { url, headers });
             reg.order.push_back(id.clone());
-            while reg.order.len() > 12_000 {
+            while reg.order.len() > 1_500 {
                 if let Some(old_id) = reg.order.pop_front() {
                     reg.map.remove(&old_id);
                 }
@@ -242,6 +242,7 @@ impl CloudManager {
             .route("/cloud/gdrive/:account_id/:file_id", get(handle_gdrive_private))
             .route("/cloud/webdav/:account_id", get(handle_webdav_stream))
             .route("/yt/proxy/:stream_id", get(handle_yt_proxy))
+            .route("/yt/embed/:video_id", get(handle_yt_embed_page))
             .route("/thumb", get(handle_thumbnail))
             .route(
                 "/vault/stream/:token/:item_id",
@@ -505,6 +506,67 @@ fn rewrite_m3u8_playlist(cm: &CloudManager, text: &str, headers: &[(String, Stri
         }
     }
     out
+}
+
+#[derive(Deserialize)]
+struct YtEmbedQuery {
+    #[serde(default)]
+    start: u64,
+}
+
+async fn handle_yt_embed_page(
+    AxumPath(video_id): AxumPath<String>,
+    Query(q): Query<YtEmbedQuery>,
+) -> Html<String> {
+    let safe_id: String = video_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect();
+    if safe_id.len() != 11 {
+        return Html("<html><body style='background:#000;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'>Invalid YouTube Video ID</body></html>".to_string());
+    }
+    let start_q = if q.start > 2 {
+        format!("&start={}", q.start)
+    } else {
+        String::new()
+    };
+    let iframe_src = format!(
+        "https://www.youtube.com/embed/{safe_id}?autoplay=1&rel=0&modestbranding=1&iv_load_policy=3&playsinline=1{start_q}"
+    );
+    let html = format!(
+        r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>html,body,iframe{{margin:0;padding:0;width:100%;height:100%;background:#000;border:0;overflow:hidden;}}</style>
+</head>
+<body>
+<iframe id="ytf" src="{iframe_src}" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe>
+<script>
+(function(){{
+  let curSec = {start_init};
+  window.addEventListener('message', function(ev) {{
+    const d = ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.type === 'vpp-embed-time' && typeof d.sec === 'number' && d.sec > 0) {{
+      curSec = Math.floor(d.sec);
+      try {{ history.replaceState(null, '', '#t=' + curSec); }} catch(_) {{}}
+    }} else if (d.type === 'vpp-embed-fallback') {{
+      const vid = encodeURIComponent(d.videoId || '{safe_id}');
+      const tParam = curSec > 2 ? ('&t=' + curSec + 's') : '';
+      window.location.replace('https://www.youtube.com/watch?v=' + vid + tParam);
+    }}
+  }});
+}})();
+</script>
+</body>
+</html>"#,
+        iframe_src = iframe_src,
+        start_init = q.start,
+        safe_id = safe_id
+    );
+    Html(html)
 }
 
 async fn handle_yt_proxy(

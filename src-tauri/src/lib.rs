@@ -543,25 +543,41 @@ fn yt_install_or_update_engine(
 #[tauri::command]
 async fn yt_open_web_player(
     app: AppHandle,
+    cm: State<'_, CloudManager>,
     url: String,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    expanded: Option<bool>,
     sponsor_block: Option<bool>,
+    lite_mode: Option<bool>,
 ) -> Result<(), String> {
-    yt_web::open_web_player(&app, url, x, y, width, height, sponsor_block.unwrap_or(true))
+    let port = cm.get_port();
+    yt_web::open_web_player(
+        &app,
+        url,
+        port,
+        left,
+        top,
+        right,
+        bottom,
+        expanded.unwrap_or(false),
+        sponsor_block.unwrap_or(true),
+        lite_mode.unwrap_or(true),
+    )
 }
 
 #[tauri::command]
 async fn yt_resize_web_player(
     app: AppHandle,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    expanded: Option<bool>,
 ) -> Result<(), String> {
-    yt_web::resize_web_player(&app, x, y, width, height);
+    yt_web::resize_web_player(&app, left, top, right, bottom, expanded.unwrap_or(false));
     Ok(())
 }
 
@@ -1038,6 +1054,7 @@ pub fn run() {
             }
             tauri::WindowEvent::Resized(_) => {
                 if window.label() == "main" {
+                    yt_web::sync_web_player_to_window(window);
                     let _ = window.app_handle().emit("main-window-resized", ());
                 }
                 if window.is_minimized().unwrap_or(false) {

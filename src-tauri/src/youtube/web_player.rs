@@ -1,10 +1,95 @@
+use crate::youtube::yt_dlp::extract_yt_video_id;
+use std::sync::{Mutex, OnceLock};
 use tauri::webview::WebviewBuilder;
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl};
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl, Window};
+
+#[derive(Debug, Clone, Copy)]
+struct EmbedLayout {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    expanded: bool,
+}
+
+static EMBED_LAYOUT: OnceLock<Mutex<EmbedLayout>> = OnceLock::new();
+
+fn layout_store() -> &'static Mutex<EmbedLayout> {
+    EMBED_LAYOUT.get_or_init(|| {
+        Mutex::new(EmbedLayout {
+            left: 12.0,
+            top: 86.0,
+            right: 12.0,
+            bottom: 72.0,
+            expanded: false,
+        })
+    })
+}
+
+fn compute_bounds(main_win: &Window, layout: EmbedLayout) -> Option<(f64, f64, f64, f64)> {
+    let phys = main_win.inner_size().ok()?;
+    let scale = main_win.scale_factor().unwrap_or(1.0);
+    let logical = phys.to_logical::<f64>(scale);
+    if logical.width < 120.0 || logical.height < 120.0 {
+        return None;
+    }
+    let maximized = main_win.is_maximized().unwrap_or(false);
+    let min_edge = if maximized { 0.0 } else { 10.0 };
+    let left = if maximized && layout.expanded {
+        0.0
+    } else {
+        layout.left.max(min_edge)
+    };
+    let right = if maximized && layout.expanded {
+        0.0
+    } else {
+        layout.right.max(min_edge)
+    };
+    let bottom = if maximized && layout.expanded {
+        0.0
+    } else {
+        layout.bottom.max(min_edge)
+    };
+    let top = layout.top.max(40.0);
+    let w = (logical.width - left - right).max(160.0);
+    let h = (logical.height - top - bottom).max(120.0);
+    Some((left, top, w, h))
+}
+
+pub fn sync_web_player_to_window(main_win: &Window) {
+    let app = main_win.app_handle();
+    let Some(wv) = app.get_webview("yt_embed") else {
+        return;
+    };
+    let layout = *layout_store().lock().unwrap();
+    if let Some((x, y, w, h)) = compute_bounds(main_win, layout) {
+        let _ = wv.set_position(LogicalPosition::new(x, y));
+        let _ = wv.set_size(LogicalSize::new(w, h));
+    }
+}
+
+fn extract_start_sec(url: &str) -> u64 {
+    for marker in ["&t=", "?t=", "#t=", "&start=", "?start="] {
+        if let Some(pos) = url.find(marker) {
+            let rest = &url[pos + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u64>() {
+                return v;
+            }
+        }
+    }
+    0
+}
 
 const YT_ENHANCER_INIT_JS: &str = r###"
 (function() {
   if (window.__VPP_YT_INIT__) return;
   window.__VPP_YT_INIT__ = true;
+
+  const isYouTubeHost = /(^|\.)youtube(?:-nocookie)?\.com$/i.test(window.location.hostname || '');
+  if (!isYouTubeHost) return;
+
+  const isEmbedPage = window.location.pathname.startsWith('/embed/');
 
   const injectStyle = () => {
     if (document.getElementById('vpp-yt-adblock-css')) return;
@@ -17,7 +102,8 @@ const YT_ENHANCER_INIT_JS: &str = r###"
       ytd-banner-promo-renderer, ytd-action-companion-ad-renderer,
       ytd-merch-shelf-renderer, .ytp-ad-overlay-container,
       .ytp-ad-text-overlay, .ytp-ad-image-overlay, .ytp-ad-message-container,
-      ytd-enforcement-message-view-model, tp-yt-paper-dialog:has(ytd-enforcement-message-view-model) {
+      ytd-enforcement-message-view-model, tp-yt-paper-dialog:has(ytd-enforcement-message-view-model),
+      #cinematics, #cinematics-container, .ytp-pause-overlay, .ytp-pause-overlay-container {
         display: none !important;
       }
       #vpp-sb-toast {
@@ -115,6 +201,8 @@ const YT_ENHANCER_INIT_JS: &str = r###"
   let currentVidId = '';
   let segments = [];
   const skippedIds = new Set();
+  let fallbackSent = false;
+  let lastReportedSec = 0;
 
   const getVideoIdFromUrl = () => {
     try {
@@ -130,8 +218,12 @@ const YT_ENHANCER_INIT_JS: &str = r###"
 
   const isSponsorBlockOn = () => {
     if (typeof window.__VPP_SB_ENABLED__ === 'boolean') return window.__VPP_SB_ENABLED__;
-    const saved = localStorage.getItem('vpp_sb_enabled');
-    return saved === null ? true : saved === '1';
+    try {
+      const saved = localStorage.getItem('vpp_sb_enabled');
+      return saved === null ? true : saved === '1';
+    } catch (_) {
+      return true;
+    }
   };
 
   const loadSponsorSegments = async (vid) => {
@@ -150,6 +242,36 @@ const YT_ENHANCER_INIT_JS: &str = r###"
       segments = data
         .filter((x) => Array.isArray(x.segment) && x.segment.length === 2 && x.segment[1] > x.segment[0] + 1)
         .map((x) => ({ cat: x.category || 'sponsor', start: x.segment[0], end: x.segment[1] }));
+    } catch (_) {}
+  };
+
+  const checkEmbedState = () => {
+    if (!isEmbedPage) return;
+    try {
+      const vid = getVideoIdFromUrl();
+      if (!fallbackSent && vid) {
+        const errEl = document.querySelector('.ytp-error, .ytp-error-content-wrap');
+        const hasErr = errEl && window.getComputedStyle(errEl).display !== 'none' && (errEl.textContent || '').trim().length > 4;
+        if (hasErr) {
+          fallbackSent = true;
+          if (window.top && window.top !== window) {
+            window.top.postMessage({ type: 'vpp-embed-fallback', videoId: vid }, '*');
+          } else {
+            window.location.replace('https://www.youtube.com/watch?v=' + encodeURIComponent(vid));
+          }
+          return;
+        }
+      }
+      const video = document.querySelector('video.html5-main-video');
+      if (video && Number.isFinite(video.currentTime) && !adActive) {
+        const sec = Math.floor(video.currentTime);
+        if (sec > 0 && Math.abs(sec - lastReportedSec) >= 2) {
+          lastReportedSec = sec;
+          if (window.top && window.top !== window) {
+            window.top.postMessage({ type: 'vpp-embed-time', sec }, '*');
+          }
+        }
+      }
     } catch (_) {}
   };
 
@@ -179,6 +301,7 @@ const YT_ENHANCER_INIT_JS: &str = r###"
     injectStyle();
     handleAds();
     checkSponsorSkip();
+    checkEmbedState();
   };
 
   if (document.readyState === 'loading') {
@@ -196,29 +319,61 @@ const YT_ENHANCER_INIT_JS: &str = r###"
     injectStyle();
     handleAds();
     checkSponsorSkip();
-  }, 250);
+    checkEmbedState();
+  }, 300);
 })();
 "###;
 
 pub fn open_web_player(
     app: &AppHandle,
     url: String,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
+    proxy_port: u16,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    expanded: bool,
     sponsor_block: bool,
+    lite_mode: bool,
 ) -> Result<(), String> {
-    let clean_url = if url.trim().is_empty() {
+    let raw_url = if url.trim().is_empty() {
         "https://www.youtube.com/".to_string()
     } else {
         url.trim().to_string()
     };
-    let parsed = Url::parse(&clean_url)
+
+    let target_url = if lite_mode && proxy_port > 0 && !raw_url.contains("/playlist?list=") {
+        if let Some(vid_id) = extract_yt_video_id(&raw_url) {
+            let start = extract_start_sec(&raw_url);
+            if start > 2 {
+                format!("http://127.0.0.1:{proxy_port}/yt/embed/{vid_id}?start={start}")
+            } else {
+                format!("http://127.0.0.1:{proxy_port}/yt/embed/{vid_id}")
+            }
+        } else {
+            raw_url
+        }
+    } else {
+        raw_url
+    };
+
+    let parsed = Url::parse(&target_url)
         .map_err(|e| format!("Li\u{00EA}n k\u{1EBF}t YouTube kh\u{00F4}ng h\u{1EE3}p l\u{1EC7}: {e}"))?;
 
-    let w = width.max(200.0);
-    let h = height.max(160.0);
+    let layout = EmbedLayout {
+        left,
+        top,
+        right,
+        bottom,
+        expanded,
+    };
+    *layout_store().lock().unwrap() = layout;
+
+    let main_win = app
+        .get_window("main")
+        .ok_or_else(|| "Kh\u{00F4}ng t\u{00EC}m th\u{1EA5}y c\u{1EED}a s\u{1ED5} ch\u{00ED}nh".to_string())?;
+
+    let (x, y, w, h) = compute_bounds(&main_win, layout).unwrap_or((12.0, 86.0, 960.0, 540.0));
     let sb_flag = if sponsor_block { "true" } else { "false" };
     let sb_store = if sponsor_block { "1" } else { "0" };
 
@@ -226,7 +381,7 @@ pub fn open_web_player(
         let _ = existing.set_position(LogicalPosition::new(x, y));
         let _ = existing.set_size(LogicalSize::new(w, h));
         let _ = existing.show();
-        let url_json = serde_json::to_string(&clean_url).map_err(|e| e.to_string())?;
+        let url_json = serde_json::to_string(&target_url).map_err(|e| e.to_string())?;
         let nav_js = format!(
             "window.__VPP_SB_ENABLED__ = {sb_flag}; try {{ localStorage.setItem('vpp_sb_enabled', '{sb_store}'); }} catch(_){{}} window.location.assign({url_json});"
         );
@@ -234,10 +389,6 @@ pub fn open_web_player(
         let _ = existing.set_focus();
         return Ok(());
     }
-
-    let main_win = app
-        .get_window("main")
-        .ok_or_else(|| "Kh\u{00F4}ng t\u{00EC}m th\u{1EA5}y c\u{1EED}a s\u{1ED5} ch\u{00ED}nh".to_string())?;
 
     let init_script = format!(
         "window.__VPP_SB_ENABLED__ = {sb_flag}; try {{ localStorage.setItem('vpp_sb_enabled', '{sb_store}'); }} catch(_){{}}\n{YT_ENHANCER_INIT_JS}"
@@ -254,18 +405,32 @@ pub fn open_web_player(
     Ok(())
 }
 
-pub fn resize_web_player(app: &AppHandle, x: f64, y: f64, width: f64, height: f64) {
-    if let Some(wv) = app.get_webview("yt_embed") {
-        if width >= 40.0 && height >= 40.0 {
-            let _ = wv.set_position(LogicalPosition::new(x, y));
-            let _ = wv.set_size(LogicalSize::new(width, height));
-        }
+pub fn resize_web_player(
+    app: &AppHandle,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    expanded: bool,
+) {
+    *layout_store().lock().unwrap() = EmbedLayout {
+        left,
+        top,
+        right,
+        bottom,
+        expanded,
+    };
+    if let Some(main_win) = app.get_window("main") {
+        sync_web_player_to_window(&main_win);
     }
 }
 
 pub fn set_web_player_visible(app: &AppHandle, visible: bool, pause_on_hide: bool) {
     if let Some(wv) = app.get_webview("yt_embed") {
         if visible {
+            if let Some(main_win) = app.get_window("main") {
+                sync_web_player_to_window(&main_win);
+            }
             let _ = wv.show();
         } else {
             if pause_on_hide {
@@ -277,9 +442,20 @@ pub fn set_web_player_visible(app: &AppHandle, visible: bool, pause_on_hide: boo
 }
 
 pub fn get_web_player_url(app: &AppHandle) -> Option<String> {
-    app.get_webview("yt_embed")
+    let raw = app
+        .get_webview("yt_embed")
         .and_then(|wv| wv.url().ok())
-        .map(|u| u.to_string())
+        .map(|u| u.to_string())?;
+    if raw.contains("/yt/embed/") {
+        if let Some(vid) = extract_yt_video_id(&raw) {
+            let sec = extract_start_sec(&raw);
+            if sec > 2 {
+                return Some(format!("https://www.youtube.com/watch?v={vid}&t={sec}s"));
+            }
+            return Some(format!("https://www.youtube.com/watch?v={vid}"));
+        }
+    }
+    Some(raw)
 }
 
 pub fn close_web_player(app: &AppHandle) {

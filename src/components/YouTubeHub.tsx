@@ -10,6 +10,7 @@ import {
   EyeOff,
   FastForward,
   Flame,
+  Globe,
   History,
   LogIn,
   LogOut,
@@ -23,7 +24,8 @@ import {
   Upload,
   UserCheck,
   X,
-  Youtube
+  Youtube,
+  Zap
 } from "lucide-react";
 import {
   AppPersistedState,
@@ -51,6 +53,7 @@ type YtPlayMode = "webview" | "mpv";
 interface EmbedSession {
   url: string;
   title: string;
+  lite: boolean;
   seq: number;
 }
 
@@ -61,6 +64,7 @@ let cachedVideos: YtVideoCard[] = [];
 let cachedQuery = "";
 let cachedEmbedSession: EmbedSession | null = null;
 let lastOpenedEmbedSeq = 0;
+let idleRamUnloadTimer: number | null = null;
 
 function formatViews(v: number): string {
   if (!v || v <= 0) return "";
@@ -94,6 +98,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
 
   const [embedSession, setEmbedSession] = useState<EmbedSession | null>(cachedEmbedSession);
   const [embedExpanded, setEmbedExpanded] = useState(false);
+  const [isMaximized, setIsMaximized] = useState(false);
   const [switchingToPro, setSwitchingToPro] = useState(false);
   const embedBoxRef = useRef<HTMLDivElement>(null);
   const reqSeqRef = useRef(0);
@@ -131,55 +136,92 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
   }, []);
 
   useEffect(() => {
+    // Hủy hẹn giờ xả RAM nếu người dùng quay lại tab YouTube kịp thời
+    if (idleRamUnloadTimer !== null) {
+      window.clearTimeout(idleRamUnloadTimer);
+      idleRamUnloadTimer = null;
+    }
+
     refreshEngine();
-    let unlisten: (() => void) | null = null;
+    const syncMax = () => {
+      invoke<boolean>("win_get_maximized_state")
+        .then((v) => setIsMaximized(v))
+        .catch(() => {});
+    };
+    syncMax();
+
+    let unlistenLogin: (() => void) | null = null;
+    let unlistenResize: (() => void) | null = null;
     listen("yt-login-updated", () => {
       setLoginWindowOpened(false);
       refreshEngine();
       flashMsg("\u0110\u00E3 t\u1EF1 \u0111\u1ED9ng l\u01B0u phi\u00EAn \u0111\u0103ng nh\u1EADp Google!");
     })
       .then((fn) => {
-        unlisten = fn;
+        unlistenLogin = fn;
       })
       .catch(() => {});
+
+    listen("main-window-resized", () => syncMax())
+      .then((fn) => {
+        unlistenResize = fn;
+      })
+      .catch(() => {});
+
     return () => {
-      if (unlisten) unlisten();
+      if (unlistenLogin) unlistenLogin();
+      if (unlistenResize) unlistenResize();
+      // Khi rời tab YouTube: ẩn khung & hẹn 20s tự giải phóng tiến trình WebView2 để hạ RAM về ~120MB
+      if (cachedEmbedSession) {
+        invoke("yt_set_web_player_visible", { visible: false, pauseOnHide: true }).catch(() => {});
+        if (idleRamUnloadTimer !== null) window.clearTimeout(idleRamUnloadTimer);
+        idleRamUnloadTimer = window.setTimeout(async () => {
+          idleRamUnloadTimer = null;
+          if (!cachedEmbedSession) return;
+          const liveUrl = await invoke<string | null>("yt_get_web_player_url").catch(() => null);
+          if (liveUrl && cachedEmbedSession) {
+            cachedEmbedSession = { ...cachedEmbedSession, url: liveUrl, seq: Date.now() };
+          }
+          lastOpenedEmbedSeq = 0;
+          await invoke("yt_close_web_player").catch(() => {});
+        }, 20_000);
+      }
     };
   }, [refreshEngine]);
 
-  // Ẩn khung nhúng chỉ khi rời tab YouTube (unmount), không gây nháy khi bấm mở rộng/thu gọn
-  useEffect(() => {
-    return () => {
-      if (cachedEmbedSession) {
-        invoke("yt_set_web_player_visible", { visible: false, pauseOnHide: false }).catch(() => {});
-      }
-    };
-  }, []);
-
-  // Đồng bộ vị trí và kích thước Child WebView theo khung giữ chỗ
+  // Gửi đúng lề (insets) xuống Rust 1 lần khi mở/đổi chế độ mở rộng — khi kéo viền Rust tự resize 0ms!
   useEffect(() => {
     if (!embedSession) return;
 
-    const getBounds = () => {
+    const getInsets = () => {
       const el = embedBoxRef.current;
       if (!el) return null;
       const r = el.getBoundingClientRect();
       if (r.width < 80 || r.height < 80) return null;
-      return { x: r.left, y: r.top, width: r.width, height: r.height };
+      const minEdge = isMaximized ? 0 : 10;
+      return {
+        left: Math.max(minEdge, Math.round(r.left)),
+        top: Math.round(r.top),
+        right: Math.max(minEdge, Math.round(window.innerWidth - r.right)),
+        bottom: Math.max(minEdge, Math.round(window.innerHeight - r.bottom)),
+        expanded: embedExpanded
+      };
     };
 
-    const ensureOpenedOrSynced = () => {
-      const b = getBounds();
-      if (!b) return;
+    const rafId = window.requestAnimationFrame(() => {
+      const ins = getInsets();
+      if (!ins) return;
       if (lastOpenedEmbedSeq !== embedSession.seq) {
         lastOpenedEmbedSeq = embedSession.seq;
         invoke("yt_open_web_player", {
           url: embedSession.url,
-          x: b.x,
-          y: b.y,
-          width: b.width,
-          height: b.height,
-          sponsorBlock: state.ytSponsorBlock
+          left: ins.left,
+          top: ins.top,
+          right: ins.right,
+          bottom: ins.bottom,
+          expanded: ins.expanded,
+          sponsorBlock: state.ytSponsorBlock,
+          liteMode: embedSession.lite
         }).catch((e) => {
           lastOpenedEmbedSeq = 0;
           setErrMsg(String(e));
@@ -187,39 +229,15 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           setEmbedSession(null);
         });
       } else {
-        invoke("yt_resize_web_player", b).catch(() => {});
+        invoke("yt_resize_web_player", ins).catch(() => {});
         invoke("yt_set_web_player_visible", { visible: true, pauseOnHide: false }).catch(() => {});
       }
-    };
-
-    let followUpTimer: number | null = null;
-    const syncWithFollowUp = () => {
-      ensureOpenedOrSynced();
-      if (followUpTimer !== null) window.clearTimeout(followUpTimer);
-      followUpTimer = window.setTimeout(() => ensureOpenedOrSynced(), 80);
-    };
-
-    const rafId = window.requestAnimationFrame(ensureOpenedOrSynced);
-    const el = embedBoxRef.current;
-    const ro = el ? new ResizeObserver(() => ensureOpenedOrSynced()) : null;
-    if (el && ro) ro.observe(el);
-    window.addEventListener("resize", syncWithFollowUp);
-
-    let unlistenWinResize: (() => void) | null = null;
-    listen("main-window-resized", () => syncWithFollowUp())
-      .then((fn) => {
-        unlistenWinResize = fn;
-      })
-      .catch(() => {});
+    });
 
     return () => {
       window.cancelAnimationFrame(rafId);
-      if (followUpTimer !== null) window.clearTimeout(followUpTimer);
-      if (ro) ro.disconnect();
-      if (unlistenWinResize) unlistenWinResize();
-      window.removeEventListener("resize", syncWithFollowUp);
     };
-  }, [embedSession, embedExpanded, state.ytSponsorBlock]);
+  }, [embedSession, embedExpanded, isMaximized, state.ytSponsorBlock]);
 
   useEffect(() => {
     if (!engine?.updating) return;
@@ -255,12 +273,17 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
     }
   }, []);
 
-  const openInEmbeddedWebView = (url: string, title?: string, card?: YtVideoCard) => {
+  const openInEmbeddedWebView = (url: string, title?: string, card?: YtVideoCard, lite = true) => {
     setErrMsg(null);
+    if (idleRamUnloadTimer !== null) {
+      window.clearTimeout(idleRamUnloadTimer);
+      idleRamUnloadTimer = null;
+    }
     if (card) onRecordYtHistory(card);
     const next: EmbedSession = {
       url,
       title: title || "YouTube",
+      lite,
       seq: Date.now()
     };
     cachedEmbedSession = next;
@@ -268,11 +291,28 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
   };
 
   const closeEmbeddedWebView = async () => {
+    if (idleRamUnloadTimer !== null) {
+      window.clearTimeout(idleRamUnloadTimer);
+      idleRamUnloadTimer = null;
+    }
     cachedEmbedSession = null;
     lastOpenedEmbedSeq = 0;
     setEmbedExpanded(false);
     setEmbedSession(null);
     await invoke("yt_close_web_player").catch(() => {});
+  };
+
+  const toggleEmbedLiteMode = async () => {
+    if (!embedSession) return;
+    const liveUrl = (await invoke<string | null>("yt_get_web_player_url").catch(() => null)) || embedSession.url;
+    const next: EmbedSession = {
+      ...embedSession,
+      url: liveUrl,
+      lite: !embedSession.lite,
+      seq: Date.now()
+    };
+    cachedEmbedSession = next;
+    setEmbedSession(next);
   };
 
   const openInProStudioMpv = async (url: string, cardId: string) => {
@@ -319,7 +359,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
 
   const handleCardPlay = async (v: YtVideoCard) => {
     if (playMode === "webview") {
-      openInEmbeddedWebView(v.url, v.title, v);
+      openInEmbeddedWebView(v.url, v.title, v, true);
     } else {
       await openInProStudioMpv(v.url, v.id);
     }
@@ -337,7 +377,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
 
     if (isDirectVideo) {
       if (playMode === "webview") {
-        openInEmbeddedWebView(q, "YouTube");
+        openInEmbeddedWebView(q, "YouTube", undefined, true);
       } else {
         await openInProStudioMpv(q, "direct");
       }
@@ -376,14 +416,16 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
   }, [section, engine?.loggedIn, state.ytHistory, videos]);
 
   if (embedSession) {
+    const edgePad = isMaximized && embedExpanded ? 0 : 10;
+    const bottomPad = embedExpanded ? (isMaximized ? 0 : 10) : 72;
     return (
       <div
         style={{
           position: "fixed",
           top: 42,
-          left: embedExpanded ? 6 : 12,
-          right: embedExpanded ? 6 : 12,
-          bottom: embedExpanded ? 6 : 72,
+          left: edgePad,
+          right: edgePad,
+          bottom: bottomPad,
           zIndex: 25,
           display: "flex",
           flexDirection: "column",
@@ -398,7 +440,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
             justifyContent: "space-between",
             alignItems: "center",
             gap: 8,
-            borderRadius: embedExpanded ? 0 : 12,
+            borderRadius: isMaximized && embedExpanded ? 0 : 12,
             cursor: "default",
             flexShrink: 0
           }}
@@ -427,6 +469,19 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <button
+              className={`pill-btn ${embedSession.lite ? "active" : ""}`}
+              style={{ height: 28, fontSize: 11.5 }}
+              title={
+                embedSession.lite
+                  ? "\u0110ang ch\u1EA1y Ch\u1EBF \u0111\u1ED9 Si\u00EAu nh\u1EB9 (ti\u1EBFt ki\u1EC7m RAM). B\u1EA5m \u0111\u1EC3 m\u1EDF trang YouTube \u0111\u1EA7y \u0111\u1EE7."
+                  : "\u0110ang m\u1EDF trang YouTube \u0111\u1EA7y \u0111\u1EE7. B\u1EA5m \u0111\u1EC3 chuy\u1EC3n v\u1EC1 Ch\u1EBF \u0111\u1ED9 Si\u00EAu nh\u1EB9."
+              }
+              onClick={toggleEmbedLiteMode}
+            >
+              {embedSession.lite ? <Zap size={12} /> : <Globe size={12} />}
+              <span>{embedSession.lite ? "Si\u00EAu nh\u1EB9" : "Trang \u0111\u1EA7y \u0111\u1EE7"}</span>
+            </button>
             <button
               className="pill-btn"
               style={{ height: 28, fontSize: 11.5 }}
@@ -457,7 +512,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
             <button
               className="icon-btn danger"
               style={{ width: 28, height: 28 }}
-              title="\u0110\u00F3ng tr\u00ECnh ph\u00E1t YouTube"
+              title="\u0110\u00F3ng tr\u00ECnh ph\u00E1t YouTube & gi\u1EA3i ph\u00F3ng RAM"
               onClick={closeEmbeddedWebView}
             >
               <X size={13} />
@@ -470,7 +525,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           style={{
             flex: 1,
             width: "100%",
-            borderRadius: embedExpanded ? 0 : 12,
+            borderRadius: isMaximized && embedExpanded ? 0 : 12,
             overflow: "hidden",
             background: "#000",
             display: "flex",
@@ -480,7 +535,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
             fontSize: 12.5
           }}
         >
-          {"\u0110ang n\u1EA1p YouTube trong c\u1EEDa s\u1ED5 ch\u00EDnh..."}
+          {"\u0110ang n\u1EA1p YouTube Si\u00EAu nh\u1EB9..."}
         </div>
       </div>
     );
@@ -514,8 +569,8 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
             <button
               className="pill-btn active"
               style={{ height: 30, fontSize: 11.5 }}
-              title="M\u1EDF trang ch\u1EE7 YouTube nh\u00FAng tr\u1EF1c ti\u1EBFp trong c\u1EEDa s\u1ED5 ch\u00EDnh"
-              onClick={() => openInEmbeddedWebView("https://www.youtube.com/", "YouTube")}
+              title="M\u1EDF trang ch\u1EE7 YouTube \u0111\u1EA7y \u0111\u1EE7 nh\u00FAng trong c\u1EEDa s\u1ED5 ch\u00EDnh"
+              onClick={() => openInEmbeddedWebView("https://www.youtube.com/", "YouTube", undefined, false)}
             >
               <ExternalLink size={12} />
               <span>{"M\u1EDF YouTube"}</span>
@@ -691,8 +746,8 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
               style={{ height: 28, fontSize: 11.5 }}
               onClick={() => updatePlayMode("webview")}
             >
-              <Play size={12} />
-              <span>{"Nh\u00FAng trong app (T\u1EE9c th\u00EC \u2022 4K HDR)"}</span>
+              <Zap size={12} />
+              <span>{"Si\u00EAu nh\u1EB9 trong app (Ti\u1EBFt ki\u1EC7m RAM)"}</span>
             </button>
             <button
               className={`pill-btn ${playMode === "mpv" ? "active" : ""}`}
@@ -704,7 +759,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
             </button>
           </div>
           <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-            {"M\u1EB9o: B\u1EA5m icon \u2728 tr\u00EAn th\u1EBB video \u0111\u1EC3 m\u1EDF nhanh b\u1EB1ng Pro Studio (libmpv)"}
+            {"T\u1EF1 x\u1EA3 RAM sau 20s r\u1EDDi tab \u2022 B\u1EA5m \u2728 \u0111\u1EC3 m\u1EDF Pro Studio"}
           </span>
         </div>
 
@@ -714,7 +769,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
               <span style={{ color: "var(--text-secondary)" }}>
                 {engine.updating
                   ? engine.message
-                  : "Ch\u1EBF \u0111\u1ED9 Nh\u00FAng trong app ch\u1EA1y ngay kh\u00F4ng c\u1EA7n t\u1EA3i g\u00EC. T\u1EA3i yt-dlp + Deno n\u1EBFu mu\u1ED1n d\u00F9ng Pro Studio (libmpv) ho\u1EB7c T\u1EA3i video v\u1EC1 m\u00E1y."}
+                  : "Ch\u1EBF \u0111\u1ED9 Si\u00EAu nh\u1EB9 ch\u1EA1y ngay kh\u00F4ng c\u1EA7n t\u1EA3i g\u00EC. T\u1EA3i yt-dlp + Deno n\u1EBFu mu\u1ED1n d\u00F9ng Pro Studio (libmpv) ho\u1EB7c T\u1EA3i video."}
               </span>
               <div style={{ display: "flex", gap: 5 }}>
                 {["GitHub", "CDN 1", "CDN 2"].map((lbl, idx) => (
