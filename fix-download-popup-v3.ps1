@@ -1,18 +1,14 @@
 $ErrorActionPreference = "Stop"
 
-# --- Ly do loi truoc: paste truc tiep vao console lam bien $pv bi null,
-# --- va .NET (ReadAllText/WriteAllText) dung thu muc C:\Users\luong thay vi repo.
-# --- Ban nay chay duoi dang FILE .ps1, dung duong dan TUYET DOI, chay lai duoc
-# --- (da sua roi thi tu bo qua, khong chen trung, khong throw vo co).
+# FIX V3 - 1 lan duy nhat: tu go cho sai, chen lai dung cho, commit + push 1 lan.
+# Loi cu: mode parse chen vao ham khac (dong 1137, khong co bien mode),
+# yt_pick_folder chen vao trong impl YouTubeManager nen Tauri khong dang ky duoc.
 $repo = "E:\AI_Prorect\ProPlayVideo-Desktop"
 if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "src-tauri/src/youtube/yt_dlp.rs"))) { $repo = $PSScriptRoot }
 if (-not (Test-Path (Join-Path $repo "src-tauri/src/youtube/yt_dlp.rs"))) { throw "Khong thay repo o $repo - copy file .ps1 nay vao thu muc repo roi chay lai" }
 Set-Location $repo
 [Environment]::CurrentDirectory = $repo
 Write-Host "Repo: $repo"
-Write-Host "PS location: $(Get-Location)"
-Write-Host ".NET cwd: $([Environment]::CurrentDirectory)"
-git rev-parse --show-toplevel
 git status --short
 
 function Get-Lf([string]$s) { if ($null -eq $s) { return "" }; return $s.Replace("`r`n", "`n") }
@@ -20,8 +16,6 @@ function FullPath([string]$Rel) { return [IO.Path]::GetFullPath((Join-Path $repo
 function Write-Utf8NoBom([string]$Path, [string]$Content, [string]$Eol) {
   $c = Get-Lf $Content
   if ($Eol) { $c = $c.Replace("`n", $Eol) }
-  $dir = [IO.Path]::GetDirectoryName($Path)
-  if (-not (Test-Path $dir)) { throw "Khong co thu muc: $dir (file: $Path)" }
   $utf8 = New-Object System.Text.UTF8Encoding($false)
   [System.IO.File]::WriteAllText($Path, $c, $utf8)
 }
@@ -60,29 +54,7 @@ function Insert-Before([string]$Content, [string]$Anchor, [string]$New, [string]
   return $Content.Substring(0, $idx) + $New + "`n" + $Content.Substring($idx)
 }
 
-# ---------- 1. Rust: yt_dlp.rs ----------
-$ytPath = FullPath "src-tauri/src/youtube/yt_dlp.rs"
-$ytFile = Read-Lf $ytPath
-$yt = $ytFile.Content
-if ([string]::IsNullOrEmpty($yt)) { throw "Doc yt_dlp.rs tra ve rong: $ytPath" }
-
-if ($yt.Contains("out_dir_override")) {
-  Write-Host "Bo qua mode parse - da co"
-} else {
-  $modeParse = @'
-        let (mode_clean, out_dir_override) = match mode.split_once('|') {
-            Some((m, d)) if !d.trim().is_empty() => (m.to_string(), Some(d.trim().to_string())),
-            _ => (mode.clone(), None),
-        };
-        let mode = mode_clean;
-'@
-  $yt = Insert-After $yt '        let bin = yt_dlp_bin_path();' $modeParse 'yt_dlp mode parse'
-}
-
-if ($yt.Contains("pub fn yt_pick_folder")) {
-  Write-Host "Bo qua yt_pick_folder - da co"
-} else {
-  $pickFolder = @'
+$pickFolderText = @'
 #[tauri::command]
 pub fn yt_pick_folder() -> Option<String> {
     use std::os::windows::process::CommandExt;
@@ -101,14 +73,94 @@ pub fn yt_pick_folder() -> Option<String> {
         Some(s)
     }
 }
-
 '@
-  $yt = Insert-Before $yt '    pub fn start_download(' $pickFolder 'yt_dlp yt_pick_folder'
+
+$modeParseText = @'
+        let (mode_clean, out_dir_override) = match mode.split_once('|') {
+            Some((m, d)) if !d.trim().is_empty() => (m.to_string(), Some(d.trim().to_string())),
+            _ => (mode.clone(), None),
+        };
+        let mode = mode_clean;
+'@
+
+# ---------- 1. yt_dlp.rs: go cho sai, chen lai dung cho ----------
+$ytPath = FullPath "src-tauri/src/youtube/yt_dlp.rs"
+$ytFile = Read-Lf $ytPath
+$yt = $ytFile.Content
+if ([string]::IsNullOrEmpty($yt)) { throw "Doc yt_dlp.rs tra ve rong: $ytPath" }
+
+# 1a. Go yt_pick_folder o bat cu cho nao (trong impl hay ngoai), roi chen lai o cuoi file = ham tu do cap module
+$lines = $yt -split "`n"
+$fnIdx = -1
+for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match 'pub fn yt_pick_folder') { $fnIdx = $i; break } }
+if ($fnIdx -ge 0) {
+  $startIdx = $fnIdx
+  if ($fnIdx -gt 0 -and $lines[$fnIdx - 1] -match '#\[tauri::command\]') { $startIdx = $fnIdx - 1 }
+  $depth = 0; $endIdx = -1
+  for ($i = $fnIdx; $i -lt $lines.Count; $i++) {
+    $depth += ([regex]::Matches($lines[$i], '\{').Count - [regex]::Matches($lines[$i], '\}').Count)
+    if ($depth -eq 0 -and $i -gt $fnIdx) { $endIdx = $i; break }
+  }
+  if ($endIdx -lt 0) { throw "Khong tim thay ket thuc yt_pick_folder" }
+  $newLines = @()
+  if ($startIdx -gt 0) { $newLines += $lines[0..($startIdx - 1)] }
+  if ($endIdx + 1 -lt $lines.Count) { $newLines += $lines[($endIdx + 1)..($lines.Count - 1)] }
+  $yt = ($newLines -join "`n")
+  Write-Host "Da go yt_pick_folder cu (dong $startIdx-$endIdx)"
+}
+$yt = $yt.TrimEnd() + "`n`n" + (Get-Lf $pickFolderText).Trim() + "`n"
+Write-Host "Da chen yt_pick_folder o cuoi file"
+
+# 1b. Go mode parse neu no nam TRUOC start_download (sai ham), giu lai neu da dung cho
+$lines = $yt -split "`n"
+$startDlIdx = -1
+for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match 'pub fn start_download') { $startDlIdx = $i; break } }
+if ($startDlIdx -lt 0) { throw "Khong thay pub fn start_download" }
+$badIdx = -1
+for ($i = 0; $i -lt $lines.Count; $i++) {
+  if ($lines[$i] -match 'let \(mode_clean, out_dir_override\)') { if ($i -lt $startDlIdx) { $badIdx = $i } }
+}
+if ($badIdx -ge 0) {
+  $endIdx = -1
+  for ($i = $badIdx; $i -lt [Math]::Min($badIdx + 10, $lines.Count); $i++) {
+    if ($lines[$i] -match 'let mode = mode_clean;') { $endIdx = $i; break }
+  }
+  if ($endIdx -lt 0) { throw "Khong tim thay ket thuc mode parse sai" }
+  $newLines = @()
+  if ($badIdx -gt 0) { $newLines += $lines[0..($badIdx - 1)] }
+  if ($endIdx + 1 -lt $lines.Count) { $newLines += $lines[($endIdx + 1)..($lines.Count - 1)] }
+  $yt = ($newLines -join "`n")
+  Write-Host "Da go mode parse sai (dong $badIdx-$endIdx)"
 }
 
-if ($yt.Contains("let out_dir = out_dir_override")) {
-  Write-Host "Bo qua out_dir - da co"
+# 1c. Chen mode parse dung cho: sau dong `let bin` DAU TIEN ke tu start_download tro di
+$lines = $yt -split "`n"
+$startDlIdx = -1
+for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match 'pub fn start_download') { $startDlIdx = $i; break } }
+$hasGoodMode = $false
+for ($i = $startDlIdx; $i -lt $lines.Count; $i++) {
+  if ($lines[$i] -match 'let \(mode_clean, out_dir_override\)') { $hasGoodMode = $true; break }
+  if ($lines[$i] -match 'pub fn ' -and $i -gt $startDlIdx) { break }
+}
+if ($hasGoodMode) {
+  Write-Host "Bo qua mode parse - da dung cho trong start_download"
 } else {
+  $binIdx = -1
+  for ($i = $startDlIdx; $i -lt $lines.Count; $i++) {
+    if ($lines[$i] -match 'let bin = yt_dlp_bin_path\(\);') { $binIdx = $i; break }
+  }
+  if ($binIdx -lt 0) { throw "Khong thay let bin trong start_download" }
+  $modeLines = (Get-Lf $modeParseText) -split "`n"
+  $newLines = @()
+  $newLines += $lines[0..$binIdx]
+  $newLines += $modeLines
+  if ($binIdx + 1 -lt $lines.Count) { $newLines += $lines[($binIdx + 1)..($lines.Count - 1)] }
+  $yt = ($newLines -join "`n")
+  Write-Host "Da chen mode parse vao start_download (sau dong $binIdx)"
+}
+
+# 1d. Cac sua con lai trong start_download, co roi thi bo qua
+if ($yt.Contains("let out_dir = out_dir_override")) { Write-Host "Bo qua out_dir - da co" } else {
   $newOutDir = @'
             let out_dir = out_dir_override
                 .filter(|s| !s.trim().is_empty())
@@ -118,10 +170,7 @@ if ($yt.Contains("let out_dir = out_dir_override")) {
 '@
   $yt = Replace-Once $yt '            let out_dir = download_dir();' $newOutDir 'yt_dlp out_dir'
 }
-
-if ($yt.Contains("needs_ffmpeg_convert")) {
-  Write-Host "Bo qua fmt_spec - da co"
-} else {
+if ($yt.Contains("needs_ffmpeg_convert")) { Write-Host "Bo qua fmt_spec - da co" } else {
   $newFmt = @'
             let mode_norm: &str = if mode.as_str() == "video_1080" { "video_1080_mp4" } else { mode.as_str() };
             let is_audio = mode_norm.starts_with("audio_");
@@ -170,22 +219,13 @@ if ($yt.Contains("needs_ffmpeg_convert")) {
 '@
   $yt = Replace-Span $yt '            let fmt_spec = match mode.as_str() {' '            };' $newFmt 'yt_dlp fmt_spec'
 }
-
-if ($yt.Contains("fmt_spec.as_str()")) {
-  Write-Host "Bo qua fmt arg - da co"
-} else {
+if ($yt.Contains("fmt_spec.as_str()")) { Write-Host "Bo qua fmt arg - da co" } else {
   $yt = Replace-Once $yt '                fmt_spec,' '                fmt_spec.as_str(),' 'yt_dlp fmt arg'
 }
-
-if ($yt.Contains("for a in &extra_args")) {
-  Write-Host "Bo qua extra_args - da co"
-} else {
+if ($yt.Contains("for a in &extra_args")) { Write-Host "Bo qua extra_args - da co" } else {
   $yt = Insert-Before $yt '            if let Some(ref tmp_cookie) = cookie_guard.path {' '            for a in &extra_args { cmd.arg(a); }' 'yt_dlp extra_args'
 }
-
-if ($yt.Contains("out_dir.display()")) {
-  Write-Host "Bo qua completed msg - da co"
-} else {
+if ($yt.Contains("out_dir.display()")) { Write-Host "Bo qua completed msg - da co" } else {
   $vidIdx = $yt.IndexOf('Videos\\VideoPlayerPro', [StringComparison]::Ordinal)
   if ($vidIdx -lt 0) { throw "KHONG TIM THAY [yt_dlp completed msg]: Videos\\VideoPlayerPro" }
   $lineStart = $yt.LastIndexOf("`n", $vidIdx) + 1
@@ -197,20 +237,18 @@ if ($yt.Contains("out_dir.display()")) {
 Write-Utf8NoBom $ytPath $yt $ytFile.Eol
 Write-Host "OK yt_dlp.rs"
 
-# ---------- 2. Rust: lib.rs ----------
+# ---------- 2. lib.rs ----------
 $libPath = FullPath "src-tauri/src/lib.rs"
 $libFile = Read-Lf $libPath
 $lib = $libFile.Content
-if ($lib.Contains("yt_pick_folder")) {
-  Write-Host "Bo qua lib.rs - da co yt_pick_folder"
-} else {
-  $lib = Replace-Once $lib 'use youtube::yt_dlp::{YouTubeManager, YtDownloadTask, YtEngineStatus, YtResolvedVideo};' 'use youtube::yt_dlp::{yt_pick_folder, YouTubeManager, YtDownloadTask, YtEngineStatus, YtResolvedVideo};' 'lib import yt_pick_folder'
-  $lib = Insert-Before $lib '        yt_start_download,' '        yt_pick_folder,' 'lib invoke yt_pick_folder'
+if ($lib.Contains("yt_pick_folder")) { Write-Host "Bo qua lib.rs - da co yt_pick_folder" } else {
+  $lib = Replace-Once $lib 'use youtube::yt_dlp::{YouTubeManager, YtDownloadTask, YtEngineStatus, YtResolvedVideo};' 'use youtube::yt_dlp::{yt_pick_folder, YouTubeManager, YtDownloadTask, YtEngineStatus, YtResolvedVideo};' 'lib import'
+  $lib = Insert-Before $lib '        yt_start_download,' '        yt_pick_folder,' 'lib invoke'
   Write-Utf8NoBom $libPath $lib $libFile.Eol
 }
 Write-Host "OK lib.rs"
 
-# ---------- 3. Frontend: DownloadPopup.tsx (ghi de moi lan, an toan) ----------
+# ---------- 3. DownloadPopup.tsx (ghi de, an toan) ----------
 $popupPath = FullPath "src/components/DownloadPopup.tsx"
 $popup = @'
 import { useState } from "react";
@@ -375,27 +413,18 @@ export function DownloadPopup({ title, onClose, onConfirm }: Props) {
 Write-Utf8NoBom $popupPath $popup "`n"
 Write-Host "OK DownloadPopup.tsx"
 
-# ---------- 4. Frontend: PlayerView.tsx ----------
+# ---------- 4. PlayerView.tsx ----------
 $pvPath = FullPath "src/components/PlayerView.tsx"
 $pvFile = Read-Lf $pvPath
 $pv = $pvFile.Content
 if ([string]::IsNullOrEmpty($pv)) { throw "Doc PlayerView.tsx tra ve rong: $pvPath" }
-
-if ($pv.Contains("DownloadPopup")) {
-  Write-Host "Bo qua import DownloadPopup - da co"
-} else {
+if ($pv.Contains("DownloadPopup")) { Write-Host "Bo qua import DownloadPopup - da co" } else {
   $pv = Insert-After $pv 'import { formatSec, SeekBar } from "./SeekBar";' 'import { DownloadPopup } from "./DownloadPopup";' 'PlayerView import popup'
 }
-
-if ($pv.Contains("showDownloadPopup")) {
-  Write-Host "Bo qua popup state - da co"
-} else {
+if ($pv.Contains("showDownloadPopup")) { Write-Host "Bo qua popup state - da co" } else {
   $pv = Insert-After $pv 'const lastSavedTick = useRef(0);' '  const [showDownloadPopup, setShowDownloadPopup] = useState(false);' 'PlayerView popup state'
 }
-
-if ($pv.Contains("setShowDownloadPopup(true)")) {
-  Write-Host "Bo qua nut tai - da doi sang popup"
-} else {
+if ($pv.Contains("setShowDownloadPopup(true)")) { Write-Host "Bo qua nut tai - da doi sang popup" } else {
   $startMarker = '{onYtDownload && ('
   $si = $pv.IndexOf($startMarker, [StringComparison]::Ordinal)
   if ($si -lt 0) { throw "KHONG TIM THAY [PlayerView] download buttons: $startMarker" }
@@ -435,10 +464,10 @@ if ($pv.Contains("setShowDownloadPopup(true)")) {
 Write-Utf8NoBom $pvPath $pv $pvFile.Eol
 Write-Host "OK PlayerView.tsx"
 
-# ---------- 5. Commit + push ----------
+# ---------- 5. Push 1 lan ----------
 git add -A
 git status --short
-git commit -m "Download popup: chon do phan giai, dinh dang MP4 WebM MP3 WAV M4A FLAC Opus, chon thu muc luu"
-if ($LASTEXITCODE -ne 0) { Write-Host "Commit khong co gi moi (co the da commit truoc do), tiep tuc push" }
+git commit -m "Fix download popup: yt_pick_folder ra khoi impl, mode parse vao dung start_download"
+if ($LASTEXITCODE -ne 0) { Write-Host "Commit khong co gi moi, tiep tuc push" }
 git push origin main
-Write-Host "XONG - cho GitHub Actions build MSI + OTA roi test."
+Write-Host "XONG - cho GitHub Actions build MSI + OTA."

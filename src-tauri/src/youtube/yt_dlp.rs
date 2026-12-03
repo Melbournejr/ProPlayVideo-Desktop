@@ -1134,11 +1134,6 @@ fn parse_yt_dlp_progress_line(line: &str) -> Option<(f64, String)> {
 impl YouTubeManager {
     pub fn get_engine_status(&self) -> YtEngineStatus {
         let bin = yt_dlp_bin_path();
-        let (mode_clean, out_dir_override) = match mode.split_once('|') {
-            Some((m, d)) if !d.trim().is_empty() => (m.to_string(), Some(d.trim().to_string())),
-            _ => (mode.clone(), None),
-        };
-        let mode = mode_clean;
         let installed = bin.exists();
         let (need_ver, need_ff, updating, percent, message, cached_ver, cached_ff) = {
             let eng = self.engine.lock().unwrap();
@@ -1619,24 +1614,6 @@ impl YouTubeManager {
         }
     }
 
-#[tauri::command]
-pub fn yt_pick_folder() -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Chon thu muc luu'; $d.ShowDialog() | Out-Null; $d.SelectedPath";
-    let out = std::process::Command::new("powershell")
-        .arg("-NoProfile")
-        .arg("-Command")
-        .arg(script)
-        .creation_flags(0x08000000)
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
-}
 
     pub fn start_download(
         &self,
@@ -1646,6 +1623,11 @@ pub fn yt_pick_folder() -> Option<String> {
         incognito: bool,
     ) -> Result<String, String> {
         let bin = yt_dlp_bin_path();
+        let (mode_clean, out_dir_override) = match mode.split_once('|') {
+            Some((m, d)) if !d.trim().is_empty() => (m.to_string(), Some(d.trim().to_string())),
+            _ => (mode.clone(), None),
+        };
+        let mode = mode_clean;
         if !bin.exists() {
             return Err("Ch\u{01B0}a c\u{00E0}i yt-dlp.exe".to_string());
         }
@@ -1829,5 +1811,24 @@ pub fn yt_pick_folder() -> Option<String> {
         });
 
         Ok(task_id)
+    }
+}
+
+#[tauri::command]
+pub fn yt_pick_folder() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Chon thu muc luu'; $d.ShowDialog() | Out-Null; $d.SelectedPath";
+    let out = std::process::Command::new("powershell")
+        .arg("-NoProfile")
+        .arg("-Command")
+        .arg(script)
+        .creation_flags(0x08000000)
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
     }
 }
