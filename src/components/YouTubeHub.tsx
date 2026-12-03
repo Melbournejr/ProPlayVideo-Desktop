@@ -43,7 +43,7 @@ interface YouTubeHubProps {
   onRecordYtHistory: (card: YtVideoCard) => void;
   onPlayResolved: (resolved: YtResolvedVideo) => void;
   onPlayLocalPath: (path: string, title: string) => void;
-  onStartYtDownload: (url: string, title: string, mode: string) => Promise<void>;
+
   onRefreshYtDownloads: () => void;
 }
 
@@ -81,7 +81,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
   onRecordYtHistory,
   onPlayResolved,
   onPlayLocalPath,
-  onStartYtDownload,
+
   onRefreshYtDownloads
 }) => {
   const [engine, setEngine] = useState<YtEngineStatus | null>(cachedEngineStatus);
@@ -221,6 +221,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           bottom: ins.bottom,
           expanded: ins.expanded,
           sponsorBlock: state.ytSponsorBlock,
+          dlBtn: state.ytCornerDownloadBtn ?? true,
           liteMode: embedSession.lite
         }).catch((e) => {
           lastOpenedEmbedSeq = 0;
@@ -344,16 +345,6 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
     }
   };
 
-  const downloadFromEmbedded = async () => {
-    if (!embedSession) return;
-    try {
-      const liveUrl = (await invoke<string | null>("yt_get_web_player_url").catch(() => null)) || embedSession.url;
-      await onStartYtDownload(liveUrl, embedSession.title, "video_1080");
-      flashMsg("\u0110\u00E3 m\u1EDF c\u1EEDa s\u1ED5 t\u1EA3i \u2014 video v\u1EABn \u0111ang ph\u00E1t");
-    } catch (e) {
-      setErrMsg(String(e));
-    }
-  };
 
   const handleCardPlay = async (v: YtVideoCard) => {
     if (playMode === "webview") {
@@ -490,15 +481,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
               <Sparkles size={12} color="var(--accent)" />
               <span>{switchingToPro ? "\u0110ang m\u1EDF..." : "Pro Studio"}</span>
             </button>
-            <button
-              className="pill-btn"
-              style={{ height: 28, fontSize: 11.5 }}
-              title="T\u1EA3i video hi\u1EC7n t\u1EA1i v\u1EC1 m\u00E1y"
-              onClick={downloadFromEmbedded}
-            >
-              <Download size={12} />
-              <span>{"T\u1EA3i MP4"}</span>
-            </button>
+
             <button
               className={`icon-btn ${embedExpanded ? "active" : ""}`}
               style={{ width: 28, height: 28 }}
@@ -596,6 +579,20 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
             >
               <FastForward size={12} />
               <span>{state.ytSponsorBlock ? "SponsorBlock: B\u1EACT" : "SponsorBlock: T\u1EAET"}</span>
+            </button>
+
+            <button
+              className={`pill-btn ${(state.ytCornerDownloadBtn ?? true) ? "active" : ""}`}
+              style={{ height: 30, fontSize: 11.5 }}
+              title="Hi\u1EC7n n\u00FAt t\u1EA3i nh\u1ECF \u1EDF g\u00F3c tr\u00EAn b\u00EAn ph\u1EA3i video"
+              onClick={() => {
+                const next = !(state.ytCornerDownloadBtn ?? true);
+                onPersistState({ ...state, ytCornerDownloadBtn: next });
+                invoke("yt_set_dl_btn", { enabled: next }).catch(() => {});
+              }}
+            >
+              <Download size={12} />
+              <span>{(state.ytCornerDownloadBtn ?? true) ? "N\u00FAt t\u1EA3i: B\u1EACT" : "N\u00FAt t\u1EA3i: T\u1EAET"}</span>
             </button>
 
             <button
@@ -1046,21 +1043,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
                           >
                             <Sparkles size={13} color="var(--accent)" />
                           </button>
-                          <button
-                            className="icon-btn"
-                            style={{ width: 26, height: 26 }}
-                            title="T\u1EA3i Video MP4"
-                            onClick={async () => {
-                              try {
-                                await onStartYtDownload(v.url, v.title, "video_1080");
-                                flashMsg("\u0110\u00E3 m\u1EDF c\u1EEDa s\u1ED5 t\u1EA3i video");
-                              } catch (e) {
-                                setErrMsg(String(e));
-                              }
-                            }}
-                          >
-                            <Download size={13} />
-                          </button>
+
                         </div>
                       </div>
                     </div>

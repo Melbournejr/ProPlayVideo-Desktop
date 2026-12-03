@@ -552,6 +552,7 @@ async fn yt_open_web_player(
     expanded: Option<bool>,
     sponsor_block: Option<bool>,
     lite_mode: Option<bool>,
+    dl_btn: Option<bool>,
 ) -> Result<(), String> {
     let port = cm.get_port();
     yt_web::open_web_player(
@@ -565,6 +566,7 @@ async fn yt_open_web_player(
         expanded.unwrap_or(false),
         sponsor_block.unwrap_or(true),
         lite_mode.unwrap_or(true),
+        dl_btn.unwrap_or(true),
     )
 }
 
@@ -611,6 +613,28 @@ async fn yt_open_login_window(app: AppHandle) -> Result<(), String> {
 async fn yt_close_login_window(app: AppHandle) -> Result<(), String> {
     yt_auth::close_login_window(&app);
     yt_web::close_web_player(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn yt_open_download_window(app: AppHandle) -> Result<(), String> {
+    yt_web::open_download_window(&app)
+}
+
+#[tauri::command]
+async fn yt_get_pending_download(window: tauri::Window) -> Option<yt_web::PendingDownload> {
+    yt_web::take_pending_download(&window)
+}
+
+#[tauri::command]
+async fn yt_close_download_window(app: AppHandle) -> Result<(), String> {
+    yt_web::close_download_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn yt_set_dl_btn(app: AppHandle, enabled: bool) -> Result<(), String> {
+    yt_web::set_dl_btn(&app, enabled);
     Ok(())
 }
 
@@ -1150,6 +1174,10 @@ pub fn run() {
             yt_get_web_player_url,
             yt_close_web_player,
             yt_open_login_window,
+            yt_open_download_window,
+            yt_get_pending_download,
+            yt_close_download_window,
+            yt_set_dl_btn,
             yt_close_login_window,
             yt_capture_login_cookies,
             yt_import_cookies_file,

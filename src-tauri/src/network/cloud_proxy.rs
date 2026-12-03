@@ -556,6 +556,10 @@ async fn handle_yt_embed_page(
       const vid = encodeURIComponent(d.videoId || '{safe_id}');
       const tParam = curSec > 2 ? ('&t=' + curSec + 's') : '';
       window.location.replace('https://www.youtube.com/watch?v=' + vid + tParam);
+    }} else if (d.type === 'vpp-download') {{
+      const vid = encodeURIComponent(d.videoId || '');
+      const ttl = encodeURIComponent(d.title || '');
+      window.location.assign('https://vpv.download/request?vid=' + vid + '&title=' + ttl);
     }}
   }});
 }})();

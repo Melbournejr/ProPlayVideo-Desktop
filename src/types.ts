@@ -141,6 +141,7 @@ export interface AppPersistedState {
   lanServerPort: number;
   bookmarks: Record<string, VideoBookmark[]>;
   ytSponsorBlock: boolean;
+  ytCornerDownloadBtn?: boolean;
   ytIncognitoDownload: boolean;
   ytPreferredQuality: number;
   ytHistory: YtVideoCard[];

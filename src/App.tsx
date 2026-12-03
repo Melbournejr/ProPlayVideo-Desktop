@@ -136,6 +136,7 @@ export const App: React.FC = () => {
     lanServerPort: 8080,
     bookmarks: {},
     ytSponsorBlock: true,
+    ytCornerDownloadBtn: true,
     ytIncognitoDownload: true,
     ytPreferredQuality: 1080,
     ytHistory: []
@@ -337,6 +338,7 @@ export const App: React.FC = () => {
           lanServerPort: loaded.lanServerPort || 8080,
           bookmarks: loaded.bookmarks || {},
           ytSponsorBlock: loaded.ytSponsorBlock ?? true,
+          ytCornerDownloadBtn: loaded.ytCornerDownloadBtn ?? true,
           ytIncognitoDownload: loaded.ytIncognitoDownload ?? true,
           ytPreferredQuality: loaded.ytPreferredQuality || 1080,
           ytHistory: loaded.ytHistory || []
@@ -838,6 +840,56 @@ export const App: React.FC = () => {
     () => downloadTasks.filter((t) => t.status === "downloading").length,
     [downloadTasks]
   );
+
+  const [dlWindowInfo, setDlWindowInfo] = useState<{ url: string; title: string } | null>(null);
+  useEffect(() => {
+    invoke<{ url: string; title: string } | null>("yt_get_pending_download")
+      .then((info) => {
+        if (info) setDlWindowInfo(info);
+      })
+      .catch(() => {});
+  }, []);
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listen("vpv-download-request", () => {
+      invoke("yt_open_download_window").catch(() => {});
+      invoke<{ url: string; title: string } | null>("yt_get_pending_download")
+        .then((info) => {
+          if (info) setDlWindowInfo(info);
+        })
+        .catch(() => {});
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  if (dlWindowInfo) {
+    return (
+      <div style={{ width: "100vw", height: "100vh", background: "#0b101b" }}>
+        <DownloadPopup
+          title={dlWindowInfo.title}
+          onClose={() => {
+            invoke("yt_close_download_window").catch(() => {});
+          }}
+          onConfirm={(mode, outDir) => {
+            const fullMode = outDir ? `${mode}|${outDir}` : mode;
+            const target = dlWindowInfo;
+            setDlWindowInfo(null);
+            doYtDownload(target.url, target.title, fullMode)
+              .then(() => {
+                invoke("yt_close_download_window").catch(() => {});
+              })
+              .catch(() => {});
+          }}
+        />
+      </div>
+    );
+  }
 
   if (playerSession) {
     return (
@@ -1638,7 +1690,7 @@ export const App: React.FC = () => {
                 startSec: findSavedPosSec(stateRef.current.positions, path)
               });
             }}
-            onStartYtDownload={startYtDownload}
+
             onRefreshYtDownloads={refreshYtDownloads}
           />
         )}

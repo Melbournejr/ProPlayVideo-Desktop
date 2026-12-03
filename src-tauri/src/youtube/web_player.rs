@@ -1,7 +1,7 @@
 use crate::youtube::yt_dlp::extract_yt_video_id;
 use std::sync::{Mutex, OnceLock};
 use tauri::webview::WebviewBuilder;
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl, Window};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl, WebviewWindowBuilder, Window};
 
 #[derive(Debug, Clone, Copy)]
 struct EmbedLayout {
@@ -24,6 +24,25 @@ fn layout_store() -> &'static Mutex<EmbedLayout> {
             expanded: false,
         })
     })
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PendingDownload {
+    pub url: String,
+    pub title: String,
+}
+
+static PENDING_DOWNLOAD: OnceLock<Mutex<Option<PendingDownload>>> = OnceLock::new();
+
+fn pending_download_store() -> &'static Mutex<Option<PendingDownload>> {
+    PENDING_DOWNLOAD.get_or_init(|| Mutex::new(None))
+}
+
+pub fn take_pending_download(window: &tauri::Window) -> Option<PendingDownload> {
+    if window.label() != "yt_download" {
+        return None;
+    }
+    pending_download_store().lock().ok()?.take()
 }
 
 fn compute_bounds(main_win: &Window, layout: EmbedLayout) -> Option<(f64, f64, f64, f64)> {
@@ -127,6 +146,27 @@ const YT_ENHANCER_INIT_JS: &str = r###"
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
       }
       #vpp-sb-toast.show { opacity: 1; }
+      #vpp-dl-btn {
+        position: absolute;
+        top: 10px;
+        right: 10px;
+        z-index: 2147483647;
+        width: 34px;
+        height: 34px;
+        border-radius: 50%;
+        border: 1px solid rgba(255, 255, 255, 0.35);
+        background: rgba(15, 23, 42, 0.82);
+        color: #f8fafc;
+        font-size: 17px;
+        line-height: 1;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        opacity: 0;
+        transition: opacity 0.2s ease;
+      }
+      .html5-video-player:hover #vpp-dl-btn { opacity: 1; }
     `;
     (document.head || document.documentElement).appendChild(style);
   };
@@ -144,6 +184,45 @@ const YT_ENHANCER_INIT_JS: &str = r###"
       el.classList.add('show');
       if (toastTimer) clearTimeout(toastTimer);
       toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+    } catch (_) {}
+  };
+
+  const isDlBtnOn = () => {
+    if (typeof window.__VPP_DL_BTN__ === 'boolean') return window.__VPP_DL_BTN__;
+    try {
+      const saved = localStorage.getItem('vpp_dl_btn');
+      return saved === null ? true : saved === '1';
+    } catch (_) {
+      return true;
+    }
+  };
+
+  const ensureDlButton = () => {
+    try {
+      const player = document.querySelector('.html5-video-player');
+      const vid = getVideoIdFromUrl();
+      let btn = document.getElementById('vpp-dl-btn');
+      if (!isDlBtnOn() || !player || !vid) {
+        if (btn) btn.remove();
+        return;
+      }
+      if (btn) return;
+      btn = document.createElement('button');
+      btn.id = 'vpp-dl-btn';
+      btn.type = 'button';
+      btn.title = 'T\u1EA3i video';
+      btn.textContent = '\u2B07';
+      btn.onclick = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const title = (document.title || '').replace(/ - YouTube$/, '');
+        if (window.top && window.top !== window) {
+          window.top.postMessage({ type: 'vpp-download', videoId: vid, title }, '*');
+        } else {
+          window.location.assign('https://vpv.download/request?vid=' + encodeURIComponent(vid) + '&title=' + encodeURIComponent(title));
+        }
+      };
+      player.appendChild(btn);
     } catch (_) {}
   };
 
@@ -302,6 +381,7 @@ const YT_ENHANCER_INIT_JS: &str = r###"
     handleAds();
     checkSponsorSkip();
     checkEmbedState();
+    ensureDlButton();
   };
 
   if (document.readyState === 'loading') {
@@ -320,6 +400,7 @@ const YT_ENHANCER_INIT_JS: &str = r###"
     handleAds();
     checkSponsorSkip();
     checkEmbedState();
+    ensureDlButton();
   }, 300);
 })();
 "###;
@@ -335,6 +416,7 @@ pub fn open_web_player(
     expanded: bool,
     sponsor_block: bool,
     lite_mode: bool,
+    dl_btn: bool,
 ) -> Result<(), String> {
     let raw_url = if url.trim().is_empty() {
         "https://www.youtube.com/".to_string()
@@ -376,6 +458,8 @@ pub fn open_web_player(
     let (x, y, w, h) = compute_bounds(&main_win, layout).unwrap_or((12.0, 86.0, 960.0, 540.0));
     let sb_flag = if sponsor_block { "true" } else { "false" };
     let sb_store = if sponsor_block { "1" } else { "0" };
+    let dl_flag = if dl_btn { "true" } else { "false" };
+    let dl_store = if dl_btn { "1" } else { "0" };
 
     if let Some(existing) = app.get_webview("yt_embed") {
         let _ = existing.set_position(LogicalPosition::new(x, y));
@@ -383,7 +467,7 @@ pub fn open_web_player(
         let _ = existing.show();
         let url_json = serde_json::to_string(&target_url).map_err(|e| e.to_string())?;
         let nav_js = format!(
-            "window.__VPP_SB_ENABLED__ = {sb_flag}; try {{ localStorage.setItem('vpp_sb_enabled', '{sb_store}'); }} catch(_){{}} window.location.assign({url_json});"
+            "window.__VPP_SB_ENABLED__ = {sb_flag}; try {{ localStorage.setItem('vpp_sb_enabled', '{sb_store}'); }} catch(_){{}} window.__VPP_DL_BTN__ = {dl_flag}; try {{ localStorage.setItem('vpp_dl_btn', '{dl_store}'); }} catch(_){{}} window.location.assign({url_json});"
         );
         let _ = existing.eval(&nav_js);
         let _ = existing.set_focus();
@@ -391,11 +475,34 @@ pub fn open_web_player(
     }
 
     let init_script = format!(
-        "window.__VPP_SB_ENABLED__ = {sb_flag}; try {{ localStorage.setItem('vpp_sb_enabled', '{sb_store}'); }} catch(_){{}}\n{YT_ENHANCER_INIT_JS}"
+        "window.__VPP_SB_ENABLED__ = {sb_flag}; try {{ localStorage.setItem('vpp_sb_enabled', '{sb_store}'); }} catch(_){{}}\nwindow.__VPP_DL_BTN__ = {dl_flag}; try {{ localStorage.setItem('vpp_dl_btn', '{dl_store}'); }} catch(_){{}}\n{YT_ENHANCER_INIT_JS}"
     );
 
+    let app_h = app.clone();
     let builder = WebviewBuilder::new("yt_embed", WebviewUrl::External(parsed))
-        .initialization_script(&init_script);
+        .initialization_script(&init_script)
+        .on_navigation(move |url| {
+            if url.host_str() == Some("vpv.download") {
+                let mut vid = String::new();
+                let mut title = String::new();
+                for (k, v) in url.query_pairs() {
+                    if k == "vid" {
+                        vid = v.into_owned();
+                    } else if k == "title" {
+                        title = v.into_owned();
+                    }
+                }
+                if !vid.is_empty() {
+                    let dl_url = format!("https://www.youtube.com/watch?v={vid}");
+                    if let Ok(mut g) = pending_download_store().lock() {
+                        *g = Some(PendingDownload { url: dl_url, title });
+                    }
+                    let _ = app_h.emit("vpv-download-request", ());
+                }
+                return false;
+            }
+            true
+        });
 
     let child = main_win
         .add_child(builder, LogicalPosition::new(x, y), LogicalSize::new(w, h))
@@ -465,5 +572,35 @@ pub fn close_web_player(app: &AppHandle) {
     }
     if let Some(win) = app.get_webview_window("yt_player") {
         let _ = win.destroy();
+    }
+}
+
+pub fn open_download_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("yt_download") {
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(app, "yt_download", WebviewUrl::App("index.html".into()))
+        .title("T\u{1EA3}i video YouTube - Video Player Pro")
+        .inner_size(480.0, 620.0)
+        .center()
+        .build()
+        .map_err(|e| format!("Kh\u{00F4}ng m\u{1EDF} \u{0111}\u{1EE3}c c\u{1EED}a s\u{1ED5} t\u{1EA3}i: {e}"))?;
+    Ok(())
+}
+
+pub fn close_download_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("yt_download") {
+        let _ = win.destroy();
+    }
+}
+
+pub fn set_dl_btn(app: &AppHandle, enabled: bool) {
+    if let Some(wv) = app.get_webview("yt_embed") {
+        let flag = if enabled { "true" } else { "false" };
+        let store = if enabled { "1" } else { "0" };
+        let js = format!("window.__VPP_DL_BTN__ = {flag}; try {{ localStorage.setItem('vpp_dl_btn', '{store}'); }} catch(_){{}}");
+        let _ = wv.eval(&js);
     }
 }
