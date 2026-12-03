@@ -63,6 +63,7 @@ import {
   THEME_ENGINES
 } from "./themes/themeConfig";
 import { PlayerView } from "./components/PlayerView";
+import { DownloadPopup } from "./components/DownloadPopup";
 import { formatSec } from "./components/SeekBar";
 import { clearThumbFailureCache, VideoThumb } from "./components/VideoThumb";
 import { ResizeHandles } from "./components/ResizeHandles";
@@ -466,7 +467,8 @@ export const App: React.FC = () => {
     }
   }, [refreshLibrary, showToast]);
 
-  const startYtDownload = useCallback(
+  const [downloadPopup, setDownloadPopup] = useState<{ url: string; title: string } | null>(null);
+  const doYtDownload = useCallback(
     async (url: string, title: string, mode: string) => {
       await invoke<string>("yt_start_download", {
         url,
@@ -477,6 +479,13 @@ export const App: React.FC = () => {
       refreshYtDownloads();
     },
     [refreshYtDownloads]
+  );
+  const startYtDownload = useCallback(
+    async (url: string, title: string, _mode: string) => {
+      void _mode;
+      setDownloadPopup({ url, title });
+    },
+    []
   );
 
   const openYouTubeResolved = useCallback(
@@ -837,6 +846,18 @@ export const App: React.FC = () => {
         style={cssVars as React.CSSProperties}
       >
         <ResizeHandles disabled={isMaximized} />
+        {downloadPopup && (
+          <DownloadPopup
+            title={downloadPopup.title}
+            onClose={() => setDownloadPopup(null)}
+            onConfirm={(mode, outDir) => {
+              const fullMode = outDir ? `${mode}|${outDir}` : mode;
+              const target = downloadPopup;
+              setDownloadPopup(null);
+              doYtDownload(target.url, target.title, fullMode).catch(() => {});
+            }}
+          />
+        )}
         <PlayerView
           title={playerSession.title}
           target={playerSession.target}
@@ -899,6 +920,18 @@ export const App: React.FC = () => {
       style={cssVars as React.CSSProperties}
     >
       <ResizeHandles disabled={isMaximized} />
+        {downloadPopup && (
+          <DownloadPopup
+            title={downloadPopup.title}
+            onClose={() => setDownloadPopup(null)}
+            onConfirm={(mode, outDir) => {
+              const fullMode = outDir ? `${mode}|${outDir}` : mode;
+              const target = downloadPopup;
+              setDownloadPopup(null);
+              doYtDownload(target.url, target.title, fullMode).catch(() => {});
+            }}
+          />
+        )}
 
       {/* Custom 1-Line TitleBar */}
       <div className="titlebar optical-glass" data-tauri-drag-region>

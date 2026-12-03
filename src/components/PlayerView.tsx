@@ -42,7 +42,6 @@ import {
   YtResolvedVideo
 } from "../types";
 import { formatSec, SeekBar } from "./SeekBar";
-import { DownloadPopup } from "./DownloadPopup";
 
 interface PlayerViewProps {
   title: string;
@@ -157,7 +156,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const hideTimer = useRef<number | null>(null);
   const hudHoveredRef = useRef(false);
   const lastSavedTick = useRef(0);
-  const [showDownloadPopup, setShowDownloadPopup] = useState(false);
   const eofHandledRef = useRef(false);
   const latestSnapRef = useRef<PlayerSnapshot | null>(null);
   const openedAtRef = useRef<number>(Date.now());
@@ -1167,30 +1165,17 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                     <span>{`SponsorBlock (${ytSession.sponsorSegments.length}): ${ytSponsorBlock ? "B\u1EACT" : "T\u1EAET"}`}</span>
                   </button>
                 )}
-                                {onYtDownload && (
+                                                {onYtDownload && (
                   <button
                     className="pill-btn"
                     style={{ height: 27, fontSize: 11 }}
                     onClick={() => {
-                      setShowDownloadPopup(true);
+                      onYtDownload(ytSession.webpageUrl, ytSession.title, "video_1080");
                     }}
                   >
                     <Download size={12} />
-                    <span>{"Táº£i xuá»‘ng"}</span>
+                    <span>{"T\u1EA3i xu\u1ED1ng"}</span>
                   </button>
-                )}
-                {showDownloadPopup && ytSession && (
-                  <DownloadPopup
-                    title={ytSession.title}
-                    onClose={() => setShowDownloadPopup(false)}
-                    onConfirm={(mode, outDir) => {
-                      const fullMode = outDir ? `${mode}|${outDir}` : mode;
-                      onYtDownload?.(ytSession.webpageUrl, ytSession.title, fullMode);
-                      setShowDownloadPopup(false);
-                      setModal("none");
-                      flashToast("ÄÃ£ báº¯t Ä‘áº§u táº£i");
-                    }}
-                  />
                 )}
               </div>
             </div>
