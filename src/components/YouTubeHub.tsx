@@ -349,9 +349,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
     try {
       const liveUrl = (await invoke<string | null>("yt_get_web_player_url").catch(() => null)) || embedSession.url;
       await onStartYtDownload(liveUrl, embedSession.title, "video_1080");
-      await closeEmbeddedWebView();
-      updateSection("downloads");
-      flashMsg("\u0110\u00E3 th\u00EAm v\u00E0o h\u00E0ng \u0111\u1EE3i t\u1EA3i YouTube");
+      flashMsg("\u0110\u00E3 m\u1EDF c\u1EEDa s\u1ED5 t\u1EA3i \u2014 video v\u1EABn \u0111ang ph\u00E1t");
     } catch (e) {
       setErrMsg(String(e));
     }
@@ -1055,8 +1053,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
                             onClick={async () => {
                               try {
                                 await onStartYtDownload(v.url, v.title, "video_1080");
-                                updateSection("downloads");
-                                flashMsg("\u0110\u00E3 th\u00EAm v\u00E0o h\u00E0ng \u0111\u1EE3i t\u1EA3i YouTube");
+                                flashMsg("\u0110\u00E3 m\u1EDF c\u1EEDa s\u1ED5 t\u1EA3i video");
                               } catch (e) {
                                 setErrMsg(String(e));
                               }
