@@ -541,6 +541,11 @@ fn yt_install_or_update_engine(
 }
 
 #[tauri::command]
+fn yt_install_ffmpeg(yt: State<'_, YouTubeManager>) -> Result<(), String> {
+    yt.install_ffmpeg()
+}
+
+#[tauri::command]
 async fn yt_open_web_player(
     app: AppHandle,
     cm: State<'_, CloudManager>,
@@ -1168,6 +1173,7 @@ pub fn run() {
             vault_get_op_progress,
             yt_get_engine_status,
             yt_install_or_update_engine,
+            yt_install_ffmpeg,
             yt_open_web_player,
             yt_resize_web_player,
             yt_set_web_player_visible,

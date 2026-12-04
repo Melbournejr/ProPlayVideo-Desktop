@@ -250,6 +250,21 @@ fn check_ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
+fn find_file_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, name) {
+                return Some(found);
+            }
+        } else if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 fn apply_mirror(url: &str, mirror_index: u8) -> String {
     match mirror_index {
         1 => format!("https://gh-proxy.com/{url}"),
@@ -1217,6 +1232,111 @@ impl YouTubeManager {
             }
         });
         Ok(())
+    }
+
+    pub fn install_ffmpeg(&self) -> Result<(), String> {
+        {
+            let mut eng = self.engine.lock().unwrap();
+            if eng.updating {
+                return Err("\u{0110}ang t\u{1EA3}i yt-dlp / FFmpeg, \u{0111}\u{1EE3}i xong r\u{1ED3}i th\u{1EED} l\u{1EA1}i".to_string());
+            }
+            eng.updating = true;
+            eng.percent = 0;
+            eng.cached_ffmpeg = None;
+            eng.message = "\u{0110}ang t\u{1EA3}i FFmpeg (~110MB, 1 l\u{1EA7}n duy nh\u{1EA5}t)...".to_string();
+        }
+
+        let mgr = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let res = mgr.run_install_ffmpeg().await;
+            let mut eng = mgr.engine.lock().unwrap();
+            eng.updating = false;
+            match res {
+                Ok(()) => {
+                    eng.percent = 100;
+                    eng.cached_ffmpeg = Some(true);
+                    eng.message = "\u{0110}\u00E3 c\u00E0i FFmpeg xong \u{2014} t\u{1EA3}i MP3/WAV/FLAC/Opus \u{0111}\u01B0\u{1EE3}c r\u{1ED3}i".to_string();
+                }
+                Err(err) => {
+                    eng.cached_ffmpeg = None;
+                    eng.message = format!("L\u{1ED7}i c\u00E0i FFmpeg: {err}");
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn run_install_ffmpeg(&self) -> Result<(), String> {
+        #[cfg(not(target_os = "windows"))]
+        return Err("Ch\u{1EC9} h\u{1ED7} tr\u{1EE3} c\u00E0i FFmpeg t\u{1EF1} \u{0111}\u{1ED9}ng tr\u00EAn Windows".to_string());
+        #[cfg(target_os = "windows")]
+        {
+            let bin_dir = app_data_dir().join("bin");
+            let _ = std::fs::create_dir_all(&bin_dir);
+            let zip_path = bin_dir.join("ffmpeg.zip");
+            let url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+            self.download_to_file(url, &zip_path, "FFmpeg", 0, 80)
+                .await?;
+
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.percent = 85;
+                eng.message = "\u{0110}ang gi\u{1EA3}i n\u00E9n FFmpeg...".to_string();
+            }
+
+            let extract_dir = bin_dir.join("ffmpeg_tmp");
+            let _ = std::fs::remove_dir_all(&extract_dir);
+            let _ = std::fs::create_dir_all(&extract_dir);
+            let z_esc = zip_path.to_string_lossy().replace('\'', "''");
+            let d_esc = extract_dir.to_string_lossy().replace('\'', "''");
+            let unzip_ok = tauri::async_runtime::spawn_blocking(move || {
+                new_hidden_command(Path::new("powershell.exe"))
+                    .args([
+                        "-NoProfile",
+                        "-Command",
+                        &format!(
+                            "Expand-Archive -LiteralPath '{z_esc}' -DestinationPath '{d_esc}' -Force"
+                        ),
+                    ])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            let _ = std::fs::remove_file(&zip_path);
+            if !unzip_ok {
+                let _ = std::fs::remove_dir_all(&extract_dir);
+                return Err("Gi\u{1EA3}i n\u00E9n ffmpeg.zip th\u{1EA5}t b\u{1EA1}i".to_string());
+            }
+            let found = find_file_recursive(&extract_dir, "ffmpeg.exe").ok_or_else(|| {
+                let _ = std::fs::remove_dir_all(&extract_dir);
+                "Kh\u00F4ng t\u00ECm th\u{1EA5}y ffmpeg.exe trong file t\u{1EA3}i v\u{1EC1}".to_string()
+            })?;
+            let target = bin_dir.join("ffmpeg.exe");
+            std::fs::copy(&found, &target).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_dir_all(&extract_dir);
+
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.percent = 95;
+                eng.message = "\u{0110}ang ki\u{1EC3}m tra FFmpeg...".to_string();
+            }
+            let target_check = target.clone();
+            let ok = tauri::async_runtime::spawn_blocking(move || {
+                new_hidden_command(&target_check)
+                    .arg("-version")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            if !ok {
+                return Err("ffmpeg.exe t\u{1EA3}i v\u{1EC1} nh\u{01B0}ng ch\u{1EA1}y th\u{1EED} th\u{1EA5}t b\u{1EA1}i".to_string());
+            }
+            Ok(())
+        }
     }
 
     async fn download_to_file(

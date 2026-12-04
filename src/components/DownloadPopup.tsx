@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Download, FolderOpen, X } from "lucide-react";
 
@@ -31,6 +31,38 @@ export function DownloadPopup({ title, onClose, onConfirm }: Props) {
     }
   });
   const [picking, setPicking] = useState(false);
+  const [hasFfmpeg, setHasFfmpeg] = useState<boolean | null>(null);
+  const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
+  const [ffmpegMsg, setFfmpegMsg] = useState("");
+  const needsFfmpeg = kind === "audio" && audioFormat !== "m4a";
+
+  useEffect(() => {
+    invoke<{ hasFfmpeg: boolean }>("yt_get_engine_status")
+      .then((st) => setHasFfmpeg(st.hasFfmpeg))
+      .catch(() => setHasFfmpeg(null));
+  }, []);
+
+  useEffect(() => {
+    if (!installingFfmpeg) return;
+    const id = window.setInterval(async () => {
+      try {
+        const st = await invoke<{ hasFfmpeg: boolean; updating: boolean }>("yt_get_engine_status");
+        if (!st.updating) {
+          window.clearInterval(id);
+          setHasFfmpeg(st.hasFfmpeg);
+          setInstallingFfmpeg(false);
+          setFfmpegMsg(
+            st.hasFfmpeg
+              ? "\u0110\u00E3 c\u00E0i FFmpeg xong \u2014 ch\u1ECDn MP3/WAV/FLAC/Opus t\u1EA3i lu\u00F4n \u0111\u01B0\u1EE3c."
+              : "C\u00E0i xong nh\u01B0ng ch\u01B0a th\u1EA5y FFmpeg \u2014 th\u1EED \u0111\u00F3ng popup m\u1EDF l\u1EA1i."
+          );
+        }
+      } catch {
+        // \u0110ang c\u00E0i, c\u1EE9 poll ti\u1EBFp
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [installingFfmpeg]);
 
   const mode = kind === "video" ? `video_${resolution}_${videoFormat}` : `audio_${audioFormat}`;
   const audioNote =
@@ -129,6 +161,27 @@ export function DownloadPopup({ title, onClose, onConfirm }: Props) {
               <button style={btnStyle(audioFormat === "opus")} onClick={() => setAudioFormat("opus")}>Opus</button>
             </div>
             <div style={{ fontSize: 12, color: "#aaa", marginTop: 6 }}>{audioNote}</div>
+            {needsFfmpeg && hasFfmpeg === false && (
+              <div style={{ marginTop: 8, padding: "10px 12px", borderRadius: 8, background: "#3a2a12", border: "1px solid #8a6d1b", fontSize: 12 }}>
+                <div>{"M\u00E1y ch\u01B0a c\u00F3 FFmpeg n\u00EAn ch\u01B0a t\u1EA3i \u0111\u01B0\u1EE3c MP3/WAV/FLAC/Opus (ch\u1EC9 M4A t\u1EA3i th\u1EB3ng \u0111\u01B0\u1EE3c)."}</div>
+                <button
+                  style={{ ...btnStyle(true), marginTop: 8, background: "#2563eb", border: "1px solid #2563eb" }}
+                  disabled={installingFfmpeg}
+                  onClick={async () => {
+                    setFfmpegMsg("");
+                    try {
+                      await invoke("yt_install_ffmpeg");
+                      setInstallingFfmpeg(true);
+                    } catch (e) {
+                      setFfmpegMsg(`L\u1ED7i c\u00E0i FFmpeg: ${String(e)}`);
+                    }
+                  }}
+                >
+                  {installingFfmpeg ? "\u0110ang t\u1EA3i FFmpeg (~110MB, 1 l\u1EA7n duy nh\u1EA5t)... \u0111\u1EC3 popup m\u1EDF, xong s\u1EBD b\u00E1o." : "C\u00E0i FFmpeg ngay (~110MB, 1 l\u1EA7n)"}
+                </button>
+                {ffmpegMsg && <div style={{ marginTop: 6, color: "#aaa" }}>{ffmpegMsg}</div>}
+              </div>
+            )}
           </>
         )}
 

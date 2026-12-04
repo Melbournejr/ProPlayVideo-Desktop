@@ -245,7 +245,11 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
     const id = window.setInterval(async () => {
       const st = await refreshEngine();
       if (st && !st.updating && st.installed) {
-        flashMsg(`\u0110\u00E3 c\u00E0i xong yt-dlp ${st.version}`);
+        if (st.message.includes("FFmpeg")) {
+          flashMsg("\u0110\u00E3 c\u00E0i xong FFmpeg \u2014 t\u1EA3i MP3/WAV/FLAC/Opus \u0111\u01B0\u1EE3c r\u1ED3i");
+        } else {
+          flashMsg(`\u0110\u00E3 c\u00E0i xong yt-dlp ${st.version}`);
+        }
       }
     }, 300);
     return () => window.clearInterval(id);
@@ -880,6 +884,25 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
             <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
               {`L\u01B0u t\u1EA1i Videos\\VideoPlayerPro \u2022 ${engine?.hasFfmpeg ? "C\u00F3 FFmpeg (H\u1ED7 tr\u1EE3 gh\u00E9p 1080p/4K)" : "Ch\u1EBF \u0111\u1ED9 g\u1ECDn (MP4 tr\u1EF1c ti\u1EBFp & \u00E2m thanh M4A)"}`}
             </span>
+            {engine && !engine.hasFfmpeg && (
+              <button
+                className="pill-btn"
+                style={{ height: 30, fontSize: 11.5 }}
+                disabled={engine.updating}
+                title="T\u1EA3i FFmpeg (~110MB, 1 l\u1EA7n duy nh\u1EA5t) v\u1EC1 m\u00E1y \u0111\u1EC3 t\u1EA3i MP3/WAV/FLAC/Opus v\u00E0 gh\u00E9p 1080p/4K"
+                onClick={async () => {
+                  try {
+                    await invoke("yt_install_ffmpeg");
+                    await refreshEngine();
+                  } catch (e) {
+                    setErrMsg(String(e));
+                  }
+                }}
+              >
+                <Download size={12} />
+                <span>{engine.updating ? `T\u1EA3i ${engine.percent}%` : "C\u00E0i FFmpeg (~110MB)"}</span>
+              </button>
+            )}
             <div style={{ display: "flex", gap: 6 }}>
               <button className="icon-btn" onClick={onRefreshYtDownloads} title="L\u00E0m m\u1EDBi">
                 <RefreshCw size={14} />
