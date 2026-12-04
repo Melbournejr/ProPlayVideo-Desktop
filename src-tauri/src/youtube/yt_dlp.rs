@@ -1255,11 +1255,11 @@ impl YouTubeManager {
                 Ok(()) => {
                     eng.percent = 100;
                     eng.cached_ffmpeg = Some(true);
-                    eng.message = "\u{0110}\u00E3 c\u00E0i FFmpeg xong \u{2014} t\u{1EA3}i MP3/WAV/FLAC/Opus \u{0111}\u01B0\u{1EE3}c r\u{1ED3}i".to_string();
+                    eng.message = "\u{0110}\u{00E3} c\u{00E0}i FFmpeg xong \u{2014} t\u{1EA3}i MP3/WAV/FLAC/Opus \u{0111}\u{01B0}\u{1EE3}c r\u{1ED3}i".to_string();
                 }
                 Err(err) => {
                     eng.cached_ffmpeg = None;
-                    eng.message = format!("L\u{1ED7}i c\u00E0i FFmpeg: {err}");
+                    eng.message = format!("L\u{1ED7}i c\u{00E0}i FFmpeg: {err}");
                 }
             }
         });
@@ -1268,7 +1268,7 @@ impl YouTubeManager {
 
     async fn run_install_ffmpeg(&self) -> Result<(), String> {
         #[cfg(not(target_os = "windows"))]
-        return Err("Ch\u{1EC9} h\u{1ED7} tr\u{1EE3} c\u00E0i FFmpeg t\u{1EF1} \u{0111}\u{1ED9}ng tr\u00EAn Windows".to_string());
+        return Err("Ch\u{1EC9} h\u{1ED7} tr\u{1EE3} c\u{00E0}i FFmpeg t\u{1EF1} \u{0111}\u{1ED9}ng tr\u{00EA}n Windows".to_string());
         #[cfg(target_os = "windows")]
         {
             let bin_dir = app_data_dir().join("bin");
@@ -1280,7 +1280,7 @@ impl YouTubeManager {
 
             if let Ok(mut eng) = self.engine.lock() {
                 eng.percent = 85;
-                eng.message = "\u{0110}ang gi\u{1EA3}i n\u00E9n FFmpeg...".to_string();
+                eng.message = "\u{0110}ang gi\u{1EA3}i n\u{00E9}n FFmpeg...".to_string();
             }
 
             let extract_dir = bin_dir.join("ffmpeg_tmp");
@@ -1306,11 +1306,11 @@ impl YouTubeManager {
             let _ = std::fs::remove_file(&zip_path);
             if !unzip_ok {
                 let _ = std::fs::remove_dir_all(&extract_dir);
-                return Err("Gi\u{1EA3}i n\u00E9n ffmpeg.zip th\u{1EA5}t b\u{1EA1}i".to_string());
+                return Err("Gi\u{1EA3}i n\u{00E9}n ffmpeg.zip th\u{1EA5}t b\u{1EA1}i".to_string());
             }
             let found = find_file_recursive(&extract_dir, "ffmpeg.exe").ok_or_else(|| {
                 let _ = std::fs::remove_dir_all(&extract_dir);
-                "Kh\u00F4ng t\u00ECm th\u{1EA5}y ffmpeg.exe trong file t\u{1EA3}i v\u{1EC1}".to_string()
+                "Kh\u{00F4}ng t\u{00EC}m th\u{1EA5}y ffmpeg.exe trong file t\u{1EA3}i v\u{1EC1}".to_string()
             })?;
             let target = bin_dir.join("ffmpeg.exe");
             std::fs::copy(&found, &target).map_err(|e| e.to_string())?;
