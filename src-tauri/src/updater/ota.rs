@@ -108,7 +108,97 @@ impl OtaManager {
         }
 
         let client = build_http_client()?;
-        let api_url = format!("https://api.github.com/repos/{clean_repo}/releases/latest");
+
+        // Cach chinh: KHONG dung GitHub API (gioi han 60 req/gio/IP chia se
+        // nen hay 403). Mo trang releases/latest, GitHub tu chuyen huong 302
+        // toi tag moi nhat; doc version/sha/ten MSI tu version.json.
+        match Self::check_update_no_api(&client, clean_repo).await {
+            Ok(result) => Ok(result),
+            Err(_) => Self::check_update_api(&client, clean_repo).await,
+        }
+    }
+
+    async fn check_update_no_api(
+        client: &reqwest::Client,
+        repo: &str,
+    ) -> Result<OtaCheckResult, String> {
+        // 1. Trang releases/latest -> redirect 302 toi /releases/tag/vX.Y.Z
+        let latest_page = format!("https://github.com/{repo}/releases/latest");
+        let resp = client
+            .get(&latest_page)
+            .send()
+            .await
+            .map_err(|e| format!("Kh\u{00F4}ng k\u{1EBF}t n\u{1ED1}i \u{0111}\u{01B0}\u{1EE3}c GitHub: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("GitHub tr\u{1EA3} l\u{1EDD}i HTTP {}", resp.status().as_u16()));
+        }
+
+        let tag = resp
+            .url()
+            .path_segments()
+            .and_then(|mut s| s.next_back())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty() && s != "latest" && (s.starts_with('v') || s.starts_with('V')))
+            .ok_or_else(|| "Kh\u{00F4}ng x\u{00E1}c \u{0111}\u{1ECB}nh \u{0111}\u{01B0}\u{1EE3}c tag b\u{1EA3}n m\u{1EDB}i nh\u{1EA5}t".to_string())?;
+
+        // 2. version.json cua ban do (workflow upload san moi release):
+        // versionName, sha256, msiName.
+        let meta_url = format!("https://github.com/{repo}/releases/download/{tag}/version.json");
+        let meta_resp = client
+            .get(&meta_url)
+            .send()
+            .await
+            .map_err(|e| format!("Kh\u{00F4}ng t\u{1EA3}i \u{0111}\u{01B0}\u{1EE3}c version.json: {e}"))?;
+
+        if !meta_resp.status().is_success() {
+            return Err(format!("Kh\u{00F4}ng t\u{1EA3}i \u{0111}\u{01B0}\u{1EE3}c version.json: HTTP {}", meta_resp.status().as_u16()));
+        }
+
+        let meta = meta_resp
+            .json::<VersionMetadata>()
+            .await
+            .map_err(|e| format!("Kh\u{00F4}ng \u{0111}\u{1ECD}c \u{0111}\u{01B0}\u{1EE3}c version.json: {e}"))?;
+
+        let mut latest_ver = tag.trim_start_matches('v').trim_start_matches('V').to_string();
+        if !meta.version_name.is_empty() {
+            latest_ver = meta.version_name;
+        }
+        let expected_sha256 = meta.sha256.trim().to_lowercase();
+        let msi_name = match meta.msi_name {
+            Some(mn) if !mn.is_empty() => mn,
+            _ => return Err("version.json thi\u{1EBF}u t\u{00EA}n file MSI".to_string()),
+        };
+
+        // 3. Ghep link MSI truc tiep; HEAD lay dung luong (chi de hien thi).
+        let msi_url = format!("https://github.com/{repo}/releases/download/{tag}/{msi_name}");
+        let msi_size = match client.head(&msi_url).send().await {
+            Ok(r) => r.content_length().unwrap_or(0),
+            Err(_) => 0,
+        };
+
+        let current_ver = env!("CARGO_PKG_VERSION").to_string();
+        let has_update = is_newer_version(&current_ver, &latest_ver);
+
+        Ok(OtaCheckResult {
+            current_version: current_ver,
+            latest_version: latest_ver,
+            has_update,
+            msi_url,
+            msi_name,
+            msi_size,
+            expected_sha256,
+            release_notes: String::new(),
+        })
+    }
+
+    async fn check_update_api(
+        client: &reqwest::Client,
+        repo: &str,
+    ) -> Result<OtaCheckResult, String> {
+        // Du phong: API cu (chi dung khi duong khong-API loi). Van co the 403
+        // neu quota IP het; luc do bao ro link tai tay.
+        let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
         let resp = client
             .get(&api_url)
             .header("Accept", "application/vnd.github+json")
@@ -117,7 +207,11 @@ impl OtaManager {
             .map_err(|e| format!("Kh\u{00F4}ng k\u{1EBF}t n\u{1ED1}i \u{0111}\u{01B0}\u{1EE3}c GitHub: {e}"))?;
 
         if !resp.status().is_success() {
-            return Err(format!("GitHub API tr\u{1EA3} l\u{1ED7}i HTTP {}", resp.status().as_u16()));
+            let code = resp.status().as_u16();
+            if code == 403 {
+                return Err(format!("GitHub API tr\u{1EA3} l\u{1EDD}i HTTP 403 (gi\u{1EDB}i h\u{1EA1}n l\u{01B0}\u{1EE3}t g\u{1ECD}i \u{0111}\u{00E3} h\u{1EBF}t). T\u{1EA3}i tay t\u{1EA1}i: https://github.com/{repo}/releases/latest"));
+            }
+            return Err(format!("GitHub API tr\u{1EA3} l\u{1EDD}i HTTP {code}"));
         }
 
         let release: GhRelease = resp

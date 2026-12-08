@@ -28,7 +28,6 @@ import {
   Search,
   Server,
   Settings,
-  Shield,
   Sun,
   Trash2,
   Wifi,
@@ -1027,7 +1026,7 @@ export const App: React.FC = () => {
           <div className={`titlebar-title ${isPro ? "mono" : ""}`} data-tauri-drag-region>
             <span
               style={{ cursor: activeTab === "library" && !selectedFolderPath ? "pointer" : "default", display: "inline-block" }}
-              title={activeTab === "library" && !selectedFolderPath ? "Nh\u1EA5n gi\u1EEF \u0111\u1EC3 m\u1EDF Kho B\u1EA3o M\u1EADt (Ctrl+Shift+V)" : undefined}
+
               onMouseDown={(e) => {
                 if (activeTab !== "library" || selectedFolderPath) return;
                 e.stopPropagation();
@@ -1866,19 +1865,7 @@ export const App: React.FC = () => {
               </div>
             </div>
 
-            {/* Thẻ Kho Bảo Mật (AES-256-GCM + Decoy PIN) */}
-            <div className="media-card" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 10 }} onClick={() => setActiveTab("vault")}>
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <Shield size={18} color="var(--accent)" />
-                <div>
-                  <div style={{ fontWeight: 700, fontSize: 14 }}>{"Kho B\u1EA3o M\u1EADt (AES-256-GCM & Decoy PIN)"}</div>
-                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                    {"M\u1EDF nhanh: Nh\u1EA5n gi\u1EEF ch\u1EEF 'Video Player Pro' tr\u00EAn thanh ti\u00EAu \u0111\u1EC1 ho\u1EB7c b\u1EA5m Ctrl+Shift+V"}
-                  </div>
-                </div>
-              </div>
-              <button className="pill-btn active" style={{ height: 32 }}>{"M\u1EDF Kho"}</button>
-            </div>
+
 
             {/* Local LAN Server Card */}
             <div className="media-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 10, cursor: "default" }}>
