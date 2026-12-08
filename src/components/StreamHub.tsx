@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   CheckCircle2,
@@ -24,13 +24,16 @@ import {
   M3uFileLoadResult,
   M3uSource,
   StreamDownloadTask,
-  StreamEntry
+  StreamEntry,
+  StreamNavPos
 } from "../types";
 import { formatSec } from "./SeekBar";
 import { CloudHub } from "./CloudHub";
 
 interface StreamHubProps {
   state: AppPersistedState;
+  savedPos: StreamNavPos | null;
+  onPosChange: (pos: StreamNavPos) => void;
   downloadTasks: StreamDownloadTask[];
   isPro: boolean;
   onPersistState: (next: AppPersistedState) => void;
@@ -50,6 +53,8 @@ function formatBytes(bytes: number): string {
 
 export const StreamHub: React.FC<StreamHubProps> = ({
   state,
+  savedPos,
+  onPosChange,
   downloadTasks,
   isPro,
   onPersistState,
@@ -58,10 +63,10 @@ export const StreamHub: React.FC<StreamHubProps> = ({
   onRequestDownload,
   onRefreshDownloads
 }) => {
-  const [subTab, setSubTab] = useState<StreamSubTab>("history");
+  const [subTab, setSubTab] = useState<StreamSubTab>(savedPos?.subTab ?? "history");
   const [urlInput, setUrlInput] = useState("");
   const [titleInput, setTitleInput] = useState("");
-  const [historySearch, setHistorySearch] = useState("");
+  const [historySearch, setHistorySearch] = useState(savedPos?.historySearch ?? "");
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   // Rename stream modal
@@ -72,10 +77,50 @@ export const StreamHub: React.FC<StreamHubProps> = ({
   const [m3uUrlInput, setM3uUrlInput] = useState("");
   const [m3uNameInput, setM3uNameInput] = useState("");
   const [m3uLoading, setM3uLoading] = useState(false);
-  const [activeM3uId, setActiveM3uId] = useState<string | null>(null);
+  const [activeM3uId, setActiveM3uId] = useState<string | null>(savedPos?.activeM3uId ?? null);
   const [iptvChannels, setIptvChannels] = useState<IptvChannel[]>([]);
-  const [iptvGroup, setIptvGroup] = useState<string>("ALL");
-  const [iptvSearch, setIptvSearch] = useState("");
+  const [iptvGroup, setIptvGroup] = useState<string>(savedPos?.iptvGroup ?? "ALL");
+  const [iptvSearch, setIptvSearch] = useState(savedPos?.iptvSearch ?? "");
+
+  // Giu vi tri kho Stream khi thoat kenh: PlayerView mo len thi App unmount
+  // StreamHub nen moi state cuc bo deu mat. Luu vi tri len App (song qua luc
+  // unmount), luc mount lai thi khoi phuc tu savedPos (chi trong phien lam viec).
+  const lastPlayedUrlRef = useRef<string | null>(savedPos?.lastPlayedUrl ?? null);
+  const scrollYRef = useRef<number>(savedPos?.scrollY ?? 0);
+  const scrollRestoredRef = useRef(false);
+  // CHU Y: cua so chinh KHONG cuon (html/body overflow hidden); noi dung tab
+  // cuon trong div .main-scroll (app.css) nen phai doc/ghi scrollTop cua no,
+  // window.scrollY luon = 0 va window.scrollTo khong co tac dung o day.
+  const readScrollY = () => {
+    if (typeof document === "undefined") return 0;
+    const sc = document.querySelector<HTMLElement>(".main-scroll");
+    return sc ? sc.scrollTop : 0;
+  };
+  const savePos = (next?: { lastPlayedUrl?: string | null; scrollY?: number }) => {
+    if (next && "lastPlayedUrl" in next) lastPlayedUrlRef.current = next.lastPlayedUrl ?? null;
+    if (next && typeof next.scrollY === "number") scrollYRef.current = next.scrollY;
+    onPosChange({
+      subTab,
+      activeM3uId,
+      iptvGroup,
+      iptvSearch,
+      historySearch,
+      lastPlayedUrl: lastPlayedUrlRef.current,
+      scrollY: scrollYRef.current
+    });
+  };
+  const playStream = (url: string, title: string, group?: string) => {
+    savePos({ scrollY: readScrollY() });
+    onPlayStream(url, title, group);
+  };
+  const playIptv = (ch: IptvChannel) => {
+    savePos({ lastPlayedUrl: ch.url, scrollY: readScrollY() });
+    onPlayStream(ch.url, ch.name, ch.group);
+  };
+  // Luu lien tuc moi khi doi muc/kho/nhom/tim kiem (ca khi doi tab ma khong phat).
+  useEffect(() => {
+    savePos();
+  }, [subTab, activeM3uId, iptvGroup, iptvSearch, historySearch]);
 
   // 2-Layer duplicate warning modal
   const [dupModal, setDupModal] = useState<{
@@ -154,7 +199,7 @@ export const StreamHub: React.FC<StreamHubProps> = ({
     return list;
   }, [iptvChannels, iptvGroup, iptvSearch]);
 
-  const loadM3uSource = async (src: M3uSource) => {
+  const loadM3uSource = async (src: M3uSource, opts?: { quiet?: boolean }) => {
     setM3uLoading(true);
     try {
       const channels =
@@ -163,18 +208,47 @@ export const StreamHub: React.FC<StreamHubProps> = ({
           : await invoke<IptvChannel[]>("stream_fetch_m3u_url", { url: src.location });
       setActiveM3uId(src.id);
       setIptvChannels(channels);
-      setIptvGroup("ALL");
-      const updatedSources = state.m3uSources.map((s) =>
-        s.id === src.id ? { ...s, channelCount: channels.length, updatedAtMs: Date.now() } : s
-      );
-      onPersistState({ ...state, m3uSources: updatedSources });
-      flashMsg(`\u0110\u00E3 n\u1EA1p ${channels.length} k\u00EAnh t\u1EEB "${src.name}"`);
+      if (!opts?.quiet) setIptvGroup("ALL");
+      if (!opts?.quiet) {
+        const updatedSources = state.m3uSources.map((s) =>
+          s.id === src.id ? { ...s, channelCount: channels.length, updatedAtMs: Date.now() } : s
+        );
+        onPersistState({ ...state, m3uSources: updatedSources });
+        flashMsg(`\u0110\u00E3 n\u1EA1p ${channels.length} k\u00EAnh t\u1EEB "${src.name}"`);
+      }
     } catch (e) {
       flashMsg(`L\u1ED7i n\u1EA1p M3U: ${String(e)}`);
     } finally {
       setM3uLoading(false);
     }
   };
+
+  // Mo lai kho IPTV da chon khi can (sau khi mount lai): nap kenh nhung khong
+  // doi nhom/tim kiem da luu, khong bao flash, khong ghi lai so kenh.
+  useEffect(() => {
+    if (subTab !== "iptv" || !activeM3uId || iptvChannels.length > 0 || m3uLoading) return;
+    const src = state.m3uSources.find((s) => s.id === activeM3uId);
+    if (src) loadM3uSource(src, { quiet: true });
+  }, [subTab, activeM3uId]);
+  // Sau khi nap xong kenh: cuon lai dung vi tri cu, dua kenh vua xem vao tam nhin.
+  useEffect(() => {
+    if (scrollRestoredRef.current) return;
+    if (savedPos?.subTab !== "iptv" || iptvChannels.length === 0) return;
+    scrollRestoredRef.current = true;
+    if (typeof document !== "undefined" && savedPos.scrollY > 0) {
+      const sc = document.querySelector<HTMLElement>(".main-scroll");
+      if (sc) sc.scrollTop = savedPos.scrollY;
+    }
+    if (savedPos.lastPlayedUrl) {
+      const cards = document.querySelectorAll("[data-ch-url]");
+      for (let i = 0; i < cards.length; i++) {
+        if (cards[i].getAttribute("data-ch-url") === savedPos.lastPlayedUrl) {
+          cards[i].scrollIntoView({ block: "nearest" });
+          break;
+        }
+      }
+    }
+  }, [iptvChannels]);
 
   const addM3uFromUrl = async () => {
     const u = m3uUrlInput.trim();
@@ -343,7 +417,7 @@ export const StreamHub: React.FC<StreamHubProps> = ({
                 onClick={() => {
                   const u = urlInput.trim();
                   if (!u) return;
-                  onPlayStream(u, titleInput.trim() || u);
+                  playStream(u, titleInput.trim() || u);
                   setUrlInput("");
                   setTitleInput("");
                 }}
@@ -440,7 +514,7 @@ export const StreamHub: React.FC<StreamHubProps> = ({
                   <div
                     key={item.id}
                     className="media-card"
-                    onClick={() => onPlayStream(item.url, item.title, item.group)}
+                    onClick={() => playStream(item.url, item.title, item.group)}
                   >
                     <div className={`icon-btn ${item.pinned ? "active" : ""}`} style={{ width: 38, height: 38, flexShrink: 0 }}>
                       <Play size={16} />
@@ -635,8 +709,14 @@ export const StreamHub: React.FC<StreamHubProps> = ({
                   <div
                     key={ch.id}
                     className="media-card"
-                    style={{ padding: "8px 10px" }}
-                    onClick={() => onPlayStream(ch.url, ch.name, ch.group)}
+                    data-ch-url={ch.url}
+                    style={{
+                      padding: "8px 10px",
+                      ...(savedPos?.lastPlayedUrl === ch.url
+                        ? { outline: "2px solid var(--accent)", outlineOffset: -2 }
+                        : null)
+                    }}
+                    onClick={() => playIptv(ch)}
                   >
                     {ch.logo ? (
                       <img
@@ -685,6 +765,7 @@ export const StreamHub: React.FC<StreamHubProps> = ({
           isPro={isPro}
           onPersistState={onPersistState}
           onPlayTarget={(target, title) => {
+            savePos({ scrollY: readScrollY() });
             if (/^https?:\/\//i.test(target)) {
               onPlayStream(target, title, "Cloud");
             } else {
@@ -755,7 +836,7 @@ export const StreamHub: React.FC<StreamHubProps> = ({
                         <button
                           className="pill-btn active"
                           style={{ height: 30 }}
-                          onClick={() => onPlayLocalPath(t.outputPath, t.title)}
+                          onClick={() => { savePos({ scrollY: readScrollY() }); onPlayLocalPath(t.outputPath, t.title); }}
                         >
                           <Play size={13} />
                           <span>{"Ph\u00E1t"}</span>
@@ -853,6 +934,7 @@ export const StreamHub: React.FC<StreamHubProps> = ({
                   const p = dupModal.check.existingPath;
                   const t = dupModal.title;
                   setDupModal(null);
+                  savePos({ scrollY: readScrollY() });
                   onPlayLocalPath(p, t);
                 }}
               >

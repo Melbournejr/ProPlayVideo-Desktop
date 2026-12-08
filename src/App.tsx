@@ -49,6 +49,7 @@ import {
   PerVideoPrefs,
   StreamDownloadTask,
   StreamEntry,
+  StreamNavPos,
   ThemeEngineId,
   VaultItemView,
   VideoBookmark,
@@ -143,6 +144,7 @@ export const App: React.FC = () => {
   });
   const [library, setLibrary] = useState<LibraryScanResult>({ videos: [], folders: [], scanRoots: [] });
   const [activeTab, setActiveTab] = useState<MainTab>("library");
+  const [streamPos, setStreamPos] = useState<StreamNavPos | null>(null);
   const [libFilter, setLibFilter] = useState<LibraryFilter>("folders");
   const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -1654,6 +1656,8 @@ export const App: React.FC = () => {
         {activeTab === "stream" && (
           <StreamHub
             state={state}
+            savedPos={streamPos}
+            onPosChange={setStreamPos}
             downloadTasks={downloadTasks}
             isPro={isPro}
             onPersistState={persistState}

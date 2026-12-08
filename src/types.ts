@@ -223,6 +223,16 @@ export interface IptvChannel {
   logo: string;
 }
 
+export interface StreamNavPos {
+  subTab: "history" | "iptv" | "cloud" | "downloads";
+  activeM3uId: string | null;
+  iptvGroup: string;
+  iptvSearch: string;
+  historySearch: string;
+  lastPlayedUrl: string | null;
+  scrollY: number;
+}
+
 export interface M3uFileLoadResult {
   path: string;
   fileName: string;
